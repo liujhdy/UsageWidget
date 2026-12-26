@@ -47,6 +47,25 @@ static void ShowTemplate() {
     Set(ID_CODE, Crlf(RelayCode(c)));
     UpdateDivisor();
 }
+// 粘贴完整模板时：自动切到“自定义”并替换原内容，避免与预填的模板拼在一起
+static bool PasteTemplate() {
+    std::wstring t;
+    bool open = false;   // 剪贴板可能正被其他程序短暂占用
+    for (int i = 0; i < 25 && !(open = OpenClipboard(win) != 0); ++i) Sleep(20);
+    if (!open) return false;
+    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) if (auto p = (const wchar_t*)GlobalLock(h)) { t = p; GlobalUnlock(h); }
+    CloseClipboard();
+    if (t.size() > 100000 || t.find(L"request") == std::wstring::npos || t.find(L"extractor") == std::wstring::npos) return false;
+    SendMessageW(C(ID_TPL), CB_SETCURSEL, 2, 0);
+    custom = Lf(TrimW(t));
+    ShowTemplate();
+    Say(Tr(L"已换成粘贴的模板，可点“测试查询”检查", L"Template replaced; press Test to check it"));
+    return true;
+}
+static LRESULT CALLBACK CodeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if ((msg == WM_PASTE || (msg == WM_CHAR && wp == 0x16)) && PasteTemplate()) return 0;
+    return DefSubclassProc(h, msg, wp, lp);
+}
 static void Fill() {
     SiteCfg c; if (cur >= 0) c = sites[cur]; else c.low = 1;
     custom = c.code;
@@ -152,8 +171,9 @@ static void Create() {
     for (auto t : { L"/v1/usage", L"/api/user/quota", Tr(L"自定义（粘贴模板）", L"Custom (paste)") }) SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)t);
     edit(ID_URL, Tr(L"站点地址 baseUrl", L"Site URL (baseUrl)"));
     edit(ID_KEY, L"API Key", ES_PASSWORD);
-    edit(ID_CODE, Tr(L"模板代码（内置模板只读；自定义时一次粘贴一个 ({ request, extractor })）", L"Template code (built-ins are read-only)"),
+    edit(ID_CODE, Tr(L"模板代码（直接粘贴 ({ request, extractor }) 即可换成自定义模板）", L"Template code (paste a ({ request, extractor }) to use your own)"),
         ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL);
+    SetWindowSubclass(C(ID_CODE), CodeProc, 1, 0);
     edit(ID_DIV, Tr(L"换算除数", L"Divisor")); edit(ID_UNIT, Tr(L"显示单位", L"Unit")); edit(ID_LOW, Tr(L"低于多少标红", L"Low balance"));
     SendMessageW(C(ID_DIV), EM_SETCUEBANNER, TRUE, (LPARAM)L"68493.15");
     SendMessageW(C(ID_UNIT), EM_SETCUEBANNER, TRUE, (LPARAM)Tr(L"按模板返回", L"From template"));

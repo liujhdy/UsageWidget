@@ -1,7 +1,8 @@
 // UsageWidget - 额度监控桌面小部件 (Codex / Antigravity / Meta Muse)
 // 原生 Win32 + GDI，单文件，静态 CRT。
 // 数据源：
-//   Codex       : 读取 %USERPROFILE%\.codex\sessions\YYYY\MM\DD\*.jsonl 末尾的 rate_limits（纯本地，零网络）
+//   Codex       : 优先调用官方命令 `codex app-server` 查询，失败时用在线接口，再退回本地日志
+//                 本地日志： %USERPROFILE%\.codex\sessions\YYYY\MM\DD\*.jsonl 末尾的 rate_limits（纯本地，零网络）
 //   Antigravity : 官方命令 `agy usage --json`
 //   Meta Muse   : `muse usage --json`（可在 ini 中修改）
 //   中转站      : 第三方 API 站点余额，见 Relay.h / SiteManager.h
@@ -21,6 +22,7 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <functional>
 #include <algorithm>
 #include <cmath>
 #include <ctime>
@@ -683,8 +685,55 @@ static Result FetchClaude(const std::wstring& credPath, const std::wstring& cfgT
     return r;
 }
 
-static Result FetchCodex(const std::wstring& base, const std::wstring& lastPath, FILETIME lastMt) {
-    // 优先走实时接口（读取 auth.json 的令牌查询 chatgpt.com/backend-api/wham/usage）
+// 逐行处理子进程输出：返回 true 表示结束；reply 非空时写回子进程 stdin
+using LineFn = std::function<bool(const std::string& line, std::string& reply)>;
+static bool RunCapture(const std::wstring& cmd, std::string& out, DWORD& code, bool& timedOut, DWORD timeoutMs,
+    const std::string& first = "", const LineFn& onLine = nullptr);
+
+// 通过官方 CLI 的 app-server（stdio JSON-RPC）读取额度，登录与令牌刷新都由 codex 自己处理
+static bool FetchCodexCli(const std::wstring& cmd, Result& r) {
+    if (cmd.empty()) return false;
+    int step = 1;
+    auto onLine = [&](const std::string& line, std::string& reply) {
+        JVal m; JParser P{ line.data(), line.data() + line.size() };
+        if (!P.parse(m) || m.t != JVal::Obj || m.get("method")) return false;
+        const JVal* id = m.get("id");
+        if (!id || id->t != JVal::Num || id->n != step) return false;
+        const JVal* res = m.get("result");
+        if (!res || res->t != JVal::Obj) return true;
+        if (step == 1) {
+            step = 2;
+            reply = "{\"method\":\"initialized\"}\n{\"id\":2,\"method\":\"account/rateLimits/read\"}\n";
+            return false;
+        }
+        const JVal* rl = res->get("rateLimits");
+        if (auto map = res->get("rateLimitsByLimitId")) if (auto c = map->get("codex")) rl = c;
+        if (!rl || rl->t != JVal::Obj) return true;
+        for (const char* k : { "primary", "secondary" }) {
+            const JVal* w = rl->get(k); double used = 0, mins = 0;
+            if (!w || w->t != JVal::Obj || !w->get("usedPercent") || !NumOf(*w->get("usedPercent"), used)) continue;
+            if (auto d = w->get("windowDurationMins")) NumOf(*d, mins);
+            Item it;
+            it.label = mins > 0 ? WindowLabelZh(mins) : L"额度"; it.labelEn = mins > 0 ? WindowLabelEn(mins) : L"Quota";
+            it.remain = std::min(100.0, std::max(0.0, 100.0 - used));
+            if (auto t = w->get("resetsAt")) it.reset = TimeOf(*t);
+            r.items.push_back(std::move(it));
+        }
+        if (auto pt = rl->get("planType")) if (pt->t == JVal::Str) r.extra = r.extraEn = ToWide(pt->s);
+        return true;
+    };
+    std::string out; DWORD code = 0; bool timedOut = false;
+    RunCapture(cmd, out, code, timedOut, 30000,
+        "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"usage_widget\",\"title\":\"UsageWidget\",\"version\":\"1.0\"}}}\n", onLine);
+    if (r.items.empty()) { r = Result(); return false; }
+    r.ok = true; r.dataTime = time(nullptr);
+    return true;
+}
+
+static Result FetchCodex(const std::wstring& cmd, const std::wstring& base, const std::wstring& lastPath, FILETIME lastMt) {
+    Result cli;
+    if (FetchCodexCli(cmd, cli)) return cli;
+    // 命令不可用时走实时接口（读取 auth.json 的令牌查询 chatgpt.com/backend-api/wham/usage）
     Result apiRes; std::wstring errZh, errEn;
     if (FetchCodexApi(apiRes, errZh, errEn)) return apiRes;
 
@@ -718,15 +767,28 @@ static Result FetchCodex(const std::wstring& base, const std::wstring& lastPath,
     return r;
 }
 
-static bool RunCapture(const std::wstring& cmd, std::string& out, DWORD& code, bool& timedOut, DWORD timeoutMs) {
+static SRWLOCK g_launchLock = SRWLOCK_INIT;   // 避免并发启动的子进程互相继承管道
+static bool RunCapture(const std::wstring& cmd, std::string& out, DWORD& code, bool& timedOut, DWORD timeoutMs,
+    const std::string& first, const LineFn& onLine) {
+    struct Lock {
+        bool held = true;
+        Lock() { AcquireSRWLockExclusive(&g_launchLock); }
+        void release() { if (held) { held = false; ReleaseSRWLockExclusive(&g_launchLock); } }
+        ~Lock() { release(); }
+    } lock;
     SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
     HANDLE rd, wr;
     if (!CreatePipe(&rd, &wr, &sa, 0)) return false;
     SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    HANDLE inRd = nullptr, inWr = nullptr;
+    if (onLine) {
+        if (!CreatePipe(&inRd, &inWr, &sa, 0)) { CloseHandle(rd); CloseHandle(wr); return false; }
+        SetHandleInformation(inWr, HANDLE_FLAG_INHERIT, 0);
+    }
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
     STARTUPINFOW si{ sizeof(si) };
     si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
-    si.hStdInput = nul; si.hStdOutput = wr; si.hStdError = wr;
+    si.hStdInput = onLine ? inRd : nul; si.hStdOutput = wr; si.hStdError = onLine ? nul : wr;
     wchar_t comspec[MAX_PATH];
     if (!GetEnvironmentVariableW(L"ComSpec", comspec, MAX_PATH)) wcscpy_s(comspec, L"cmd.exe");
     std::wstring cl = L"\"" + std::wstring(comspec) + L"\" /d /s /c \"" + cmd + L"\"";
@@ -739,12 +801,17 @@ static bool RunCapture(const std::wstring& cmd, std::string& out, DWORD& code, b
         CREATE_NO_WINDOW | CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS, nullptr, nullptr, &si, &pi);
     CloseHandle(wr);
     if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
-    if (!ok) { CloseHandle(rd); CloseHandle(job); return false; }
+    if (inRd) CloseHandle(inRd);
+    lock.release();
+    if (!ok) { CloseHandle(rd); CloseHandle(job); if (inWr) CloseHandle(inWr); return false; }
     AssignProcessToJobObject(job, pi.hProcess);
     ResumeThread(pi.hThread); CloseHandle(pi.hThread);
+    auto send = [&](const std::string& t) { DWORD n; if (inWr && !t.empty()) WriteFile(inWr, t.data(), (DWORD)t.size(), &n, nullptr); };
+    send(first);
     ULONGLONG t0 = GetTickCount64();
     char buf[4096]; int idleAfterExit = 0; timedOut = false;
-    for (;;) {
+    bool finished = false;
+    while (!finished) {
         DWORD avail = 0;
         if (!PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr)) break;
         if (avail) {
@@ -752,12 +819,17 @@ static bool RunCapture(const std::wstring& cmd, std::string& out, DWORD& code, b
             if (!ReadFile(rd, buf, std::min<DWORD>(avail, sizeof(buf)), &n, nullptr) || !n) break;
             out.append(buf, n);
             if (out.size() > (8u << 20)) break;
+            for (size_t e; onLine && !finished && (e = out.find('\n')) != std::string::npos;) {
+                std::string line = out.substr(0, e), reply; out.erase(0, e + 1);
+                finished = onLine(line, reply); send(reply);
+            }
             continue;
         }
         if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0 && ++idleAfterExit > 20) break;
         if (GetTickCount64() - t0 > timeoutMs) { timedOut = true; break; }
         Sleep(50);
     }
+    if (inWr) CloseHandle(inWr);   // stdin 关闭后 app-server 自行退出
     WaitForSingleObject(pi.hProcess, timedOut ? 0 : 3000);
     code = 0; GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess); CloseHandle(rd);
@@ -967,6 +1039,7 @@ static HFONT g_fTitle, g_fText, g_fSmall, g_fPct;
 static std::wstring g_dir, g_ini;
 static std::vector<Source> g_src;
 static int g_cliMin = 5, g_bgAlpha = 235, g_width = 280;
+static bool g_desktop = false;     // 只在桌面显示：位于所有窗口之下、桌面图标之上
 static bool g_top = true, g_light = false, g_compact = false, g_btnHover = false;
 static RECT g_toggleRc = {};
 static int g_curW = 280, g_curH = 120;
@@ -977,22 +1050,29 @@ static std::wstring g_bgCachePath;
 
 #define WM_APP_RESULT (WM_APP + 1)
 enum {
-    ID_REFRESH = 1, ID_COMPACT, ID_TOP, ID_LIGHT, ID_BG_PICK, ID_BG_CLEAR,
-    ID_LANG_ZH, ID_LANG_EN, ID_AUTORUN, ID_CONFIG, ID_FOLDER, ID_EXIT, ID_SITES,
+    ID_REFRESH = 1, ID_COMPACT, ID_LIGHT, ID_BG_PICK, ID_BG_CLEAR,
+    ID_LANG_ZH, ID_LANG_EN, ID_AUTORUN, ID_CONFIG, ID_FOLDER, ID_EXIT = 12, ID_SITES = 13,
     ID_SRC_BASE = 100,
     ID_MOVE_UP_BASE = 200,
     ID_MOVE_DOWN_BASE = 250,
     ID_MOVE_TOP_BASE = 300,
     ID_MOVE_BOTTOM_BASE = 350,
     ID_BG_ALPHA_BASE = 400,
-    ID_REFRESH_MIN_BASE = 450
+    ID_REFRESH_MIN_BASE = 450,
+    ID_SCALE_BASE = 470,
+    ID_LAYER_BASE = 490
 };
 static const int BG_ALPHA_PCTS[] = { 100, 85, 70, 50, 30, 15, 0 };
 static const int BG_ALPHA_COUNT = (int)(sizeof(BG_ALPHA_PCTS) / sizeof(BG_ALPHA_PCTS[0]));
 static const int REFRESH_MINS[] = { 1, 3, 5, 10, 15, 30, 60 };
 static const int REFRESH_MIN_COUNT = (int)(sizeof(REFRESH_MINS) / sizeof(REFRESH_MINS[0]));
 
-static int S(int v) { return MulDiv(v, (int)g_dpi, 96); }
+static int g_scale = 100;          // 大小比例（%）
+static const int SCALE_MIN = 50, SCALE_MAX = 300;
+static const int SCALES[] = { 75, 90, 100, 110, 125, 150, 175, 200 };
+static const int SCALE_COUNT = (int)(sizeof(SCALES) / sizeof(SCALES[0]));
+static int S(int v) { return MulDiv(v, (int)g_dpi * g_scale, 9600); }
+static void MakeFonts();
 
 struct Theme { COLORREF bg, text, dim, track, line, good, warn, bad; };
 static const Theme THEME_DARK = {
@@ -1039,6 +1119,52 @@ static std::wstring FmtAgo(time_t t) {
     return b;
 }
 
+// ============================================================ 窗口层级
+static bool g_placing = false;
+static bool IsDesktopWnd(HWND h) {
+    wchar_t c[32] = {};
+    return h && GetClassNameW(h, c, 32) && (!wcscmp(c, L"Progman") || !wcscmp(c, L"WorkerW"));
+}
+// 桌面附属窗口：从属于桌面，或由资源管理器进程创建的无标题栏窗口（如 Fences 分区）
+static bool IsDesktopPart(HWND h, HWND desktop) {
+    if (IsDesktopWnd(GetAncestor(h, GA_ROOTOWNER))) return true;
+    DWORD a = 0, b = 0;
+    GetWindowThreadProcessId(h, &a); GetWindowThreadProcessId(desktop, &b);
+    return a == b && (GetWindowLongW(h, GWL_STYLE) & WS_CAPTION) != WS_CAPTION && !(GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOPMOST);
+}
+static void ApplyLayer() {
+    if (!g_hwnd) return;
+    const UINT f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    g_placing = true;
+    if (!g_desktop) SetWindowPos(g_hwnd, g_top ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, f);
+    else {
+        if (GetWindowLongW(g_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) SetWindowPos(g_hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, f);
+        // 紧贴在桌面及其附属窗口（如 Fences 分区）之上、普通窗口之下。
+        // “显示桌面”会把桌面整体提到前面，重新定位后悬浮窗随之可见。
+        HWND fg = GetForegroundWindow(), top = IsDesktopWnd(fg) ? fg : GetShellWindow();
+        for (HWND h = top; h && (h = GetWindow(h, GW_HWNDPREV)) != nullptr;) {
+            if (h == g_hwnd || !IsWindowVisible(h)) continue;
+            if (!IsDesktopPart(h, top)) break;
+            top = h;
+        }
+        HWND after = top ? GetWindow(top, GW_HWNDPREV) : HWND_BOTTOM;
+        if (after == g_hwnd) { g_placing = false; return; }
+        if (!after || (GetWindowLongW(after, GWL_EXSTYLE) & WS_EX_TOPMOST)) after = HWND_TOP;
+        SetWindowPos(g_hwnd, after, 0, 0, 0, 0, f);
+    }
+    g_placing = false;
+}
+static void CALLBACK OnForeground(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
+    ApplyLayer();
+    SetTimer(g_hwnd, 2, 250, nullptr);   // 切换动画结束后再校正一次
+}
+static void UpdateLayerHook() {   // 仅桌面模式需要监听前台变化
+    static HWINEVENTHOOK hook = nullptr;
+    if (g_desktop && !hook) hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, OnForeground, 0, 0, WINEVENT_OUTOFCONTEXT);
+    else if (!g_desktop && hook) { UnhookWinEvent(hook); hook = nullptr; KillTimer(g_hwnd, 2); }
+    ApplyLayer();
+}
+
 // ============================================================ 配置
 static std::wstring IniStr(const wchar_t* sec, const wchar_t* key, const wchar_t* def) {
     wchar_t b[1024]; GetPrivateProfileStringW(sec, key, def, b, 1024, g_ini.c_str()); return b;
@@ -1057,9 +1183,10 @@ static void EnsureIni() {
         L"\xFEFF; UsageWidget 配置文件（修改后右键 → 立即刷新 或重启生效）\r\n"
         L"[General]\r\n"
         L"; 置顶 1/0；浅色主题(白底黑字) 1/0；Compact=1 为精简浏览；Language=zh/en；BgOpacity 为背景不透明度(0-255)；BackgroundImage 为自选背景图路径\r\n"
+        L"; DesktopOnly=1 只在桌面显示（优先于 TopMost）；Scale 为大小比例(50-300)\r\n"
         L"; Order 为各模型显示顺序（也可直接在右键菜单 → 排序 中调整）\r\n"
-        L"TopMost=1\r\nCompact=0\r\nLightTheme=0\r\nLanguage=zh\r\nBgOpacity=235\r\nBackgroundImage=\r\nWidth=280\r\nCliRefreshMinutes=5\r\nOrder=Codex,Antigravity,Muse,DeepSeek,Claude\r\nX=-1\r\nY=-1\r\n\r\n"
-        L"[Codex]\r\nEnabled=1\r\n; 留空 = %USERPROFILE%\\.codex\\sessions\r\nSessionsDir=\r\n\r\n"
+        L"TopMost=1\r\nDesktopOnly=0\r\nScale=100\r\nCompact=0\r\nLightTheme=0\r\nLanguage=zh\r\nBgOpacity=235\r\nBackgroundImage=\r\nWidth=280\r\nCliRefreshMinutes=5\r\nOrder=Codex,Antigravity,Muse,DeepSeek,Claude\r\nX=-1\r\nY=-1\r\n\r\n"
+        L"[Codex]\r\nEnabled=1\r\n; 官方命令；留空则只用在线接口和本地日志\r\nCommand=codex app-server\r\n; 留空 = %USERPROFILE%\\.codex\\sessions\r\nSessionsDir=\r\n\r\n"
         L"[Antigravity]\r\nEnabled=1\r\n; 官方文档：agy usage --json（Antigravity CLI v1.5.22+）\r\nCommand=agy usage --json\r\n\r\n"
         L"[Muse]\r\nEnabled=0\r\n; Meta Muse Code CLI；若命令不同请在此修改\r\nCommand=muse usage --json\r\n\r\n"
         L"[DeepSeek]\r\nEnabled=1\r\n; 留空则读取环境变量 DEEPSEEK_API_KEY\r\nApiKey=\r\n; 低余额阈值(默认10)；Budget>0 时同时显示进度条\r\nLowBalance=10\r\nBudget=0\r\n\r\n"
@@ -1072,6 +1199,9 @@ static void EnsureIni() {
 static void LoadConfig() {
     EnsureIni();
     g_top = IniInt(L"General", L"TopMost", 1) != 0;
+    g_desktop = IniInt(L"General", L"DesktopOnly", 0) != 0;
+    const int oldScale = g_scale;
+    g_scale = std::min(SCALE_MAX, std::max(SCALE_MIN, IniInt(L"General", L"Scale", 100)));
     g_compact = IniInt(L"General", L"Compact", 0) != 0;
     g_light = IniInt(L"General", L"LightTheme", 0) != 0;
     std::wstring lang = IniStr(L"General", L"Language", L"zh");
@@ -1082,7 +1212,8 @@ static void LoadConfig() {
     g_cliMin = std::max(1, IniInt(L"General", L"CliRefreshMinutes", 5));
     if (g_hwnd) {
         SetWindowTextW(g_hwnd, Tr(L"额度监控", L"Usage Monitor"));
-        SetWindowPos(g_hwnd, g_top ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        UpdateLayerHook();
+        if (g_scale != oldScale) { MakeFonts(); g_bgCachePath.clear(); }
     }
 
     wchar_t prof[MAX_PATH]; GetEnvironmentVariableW(L"USERPROFILE", prof, MAX_PATH);
@@ -1090,6 +1221,7 @@ static void LoadConfig() {
     v[0].key = L"Codex"; v[0].title = L"Codex"; v[0].kind = KIND_CODEX; v[0].accent = RGB(16, 163, 127);
     v[0].arg = IniStr(L"Codex", L"SessionsDir", L"");
     if (v[0].arg.empty()) v[0].arg = std::wstring(prof) + L"\\.codex\\sessions";
+    v[0].arg2 = IniStr(L"Codex", L"Command", L"codex app-server");
     v[1].key = L"Antigravity"; v[1].title = L"Antigravity"; v[1].kind = KIND_CLI; v[1].accent = RGB(66, 133, 244);
     v[1].arg = IniStr(L"Antigravity", L"Command", L"agy usage --json");
     v[2].key = L"Muse"; v[2].title = L"Meta Muse"; v[2].kind = KIND_CLI; v[2].accent = RGB(160, 110, 255);
@@ -1200,7 +1332,7 @@ struct Task { std::wstring key; int kind; std::wstring arg, arg2, raw, lastPath;
 struct FetchMsg { std::wstring key; Result res; std::wstring sig; };
 
 static Result DoFetch(const Task& t) {
-    if (t.kind == KIND_CODEX) return FetchCodex(t.arg, t.lastPath, t.lastMt);
+    if (t.kind == KIND_CODEX) return FetchCodex(t.arg2, t.arg, t.lastPath, t.lastMt);
     if (t.kind == KIND_DEEPSEEK) return FetchDeepSeek(t.arg, t.num1, t.num2);
     if (t.kind == KIND_CLAUDE) return FetchClaude(t.arg, t.arg2);
     if (t.kind == KIND_SITE) return FetchRelay(*t.site);
@@ -1221,7 +1353,7 @@ static Task MakeTask(int i, bool force) {
 static void StartFetch(int i, bool force) {
     Source& s = g_src[i];
     if (!s.enabled || s.busy) return;
-    if (s.kind == KIND_CLI) RefreshPath();
+    if (s.kind == KIND_CLI || s.kind == KIND_CODEX) RefreshPath();
     Task* t = new Task(MakeTask(i, force));
     s.busy = true; s.lastStart = GetTickCount64();
     HANDLE h = CreateThread(nullptr, s.kind == KIND_SITE ? 1024 * 1024 : 256 * 1024, Worker, t, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
@@ -1709,6 +1841,14 @@ static void ToggleCompact() {
     RedrawLayered(true);
 }
 
+static void SetScale(int v) {
+    v = std::min(SCALE_MAX, std::max(SCALE_MIN, v));
+    if (v == g_scale) return;
+    g_scale = v; IniSetInt(L"General", L"Scale", v);
+    MakeFonts(); g_bgCachePath.clear();
+    RedrawLayered(true);
+}
+
 static void Relayout() {
     RedrawLayered();
 }
@@ -1784,6 +1924,21 @@ static void ShowMenu(HWND hw, int x, int y) {
     }
     AppendMenuW(m, MF_POPUP, (UINT_PTR)mSort, Tr(L"排序", L"Order"));
 
+    HMENU mScale = CreatePopupMenu();
+    bool scaleHit = false;
+    for (int i = 0; i < SCALE_COUNT; ++i) {
+        wchar_t lbl[16]; swprintf_s(lbl, L"%d%%", SCALES[i]);
+        if (SCALES[i] == g_scale) scaleHit = true;
+        AppendMenuW(mScale, MF_STRING | (SCALES[i] == g_scale ? MF_CHECKED : 0), ID_SCALE_BASE + i, lbl);
+    }
+    AppendMenuW(mScale, MF_SEPARATOR, 0, nullptr);
+    if (!scaleHit) {
+        wchar_t lbl[48]; swprintf_s(lbl, Tr(L"当前 (%d%%)", L"Current (%d%%)"), g_scale);
+        AppendMenuW(mScale, MF_STRING | MF_CHECKED | MF_GRAYED, 0, lbl);
+    }
+    AppendMenuW(mScale, MF_STRING | MF_GRAYED, 0, Tr(L"Ctrl + 滚轮可微调", L"Ctrl + wheel to fine-tune"));
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)mScale, Tr(L"大小比例", L"Size"));
+
     HMENU mBg = CreatePopupMenu();
     AppendMenuW(mBg, MF_STRING, ID_BG_PICK, Tr(L"选择背景图片…", L"Choose image…"));
     AppendMenuW(mBg, MF_STRING | (g_bgPath.empty() ? MF_GRAYED : 0), ID_BG_CLEAR, Tr(L"清除背景图片", L"Clear image"));
@@ -1816,7 +1971,12 @@ static void ShowMenu(HWND hw, int x, int y) {
     AppendMenuW(mLang, MF_STRING | (g_en ? MF_CHECKED : 0), ID_LANG_EN, L"English");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)mLang, Tr(L"语言 / Language", L"Language / 语言"));
 
-    AppendMenuW(m, MF_STRING | (g_top ? MF_CHECKED : 0), ID_TOP, Tr(L"窗口置顶", L"Always on top"));
+    HMENU mLayer = CreatePopupMenu();
+    AppendMenuW(mLayer, MF_STRING, ID_LAYER_BASE, Tr(L"始终置顶", L"Always on top"));
+    AppendMenuW(mLayer, MF_STRING, ID_LAYER_BASE + 1, Tr(L"普通窗口", L"Normal window"));
+    AppendMenuW(mLayer, MF_STRING, ID_LAYER_BASE + 2, Tr(L"只在桌面显示", L"Desktop only"));
+    CheckMenuRadioItem(mLayer, ID_LAYER_BASE, ID_LAYER_BASE + 2, ID_LAYER_BASE + (g_desktop ? 2 : g_top ? 0 : 1), MF_BYCOMMAND);
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)mLayer, Tr(L"显示位置", L"Window layer"));
     AppendMenuW(m, MF_STRING | (AutorunEnabled() ? MF_CHECKED : 0), ID_AUTORUN, Tr(L"开机自启", L"Run at startup"));
     AppendMenuW(m, MF_STRING, ID_CONFIG, Tr(L"打开配置文件", L"Open config file"));
     AppendMenuW(m, MF_STRING, ID_FOLDER, Tr(L"打开程序目录（含原始输出）", L"Open program folder"));
@@ -1852,6 +2012,9 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case WM_MOUSEWHEEL:
+        if (GET_KEYSTATE_WPARAM(wp) & MK_CONTROL) SetScale(g_scale + (GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 5 : -5));
+        return 0;
     case WM_MOUSELEAVE:
         if (g_btnHover) { g_btnHover = false; RedrawLayered(); }
         return 0;
@@ -1929,6 +2092,14 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             RedrawLayered();
             return 0;
         }
+        if (id >= ID_SCALE_BASE && id < ID_SCALE_BASE + SCALE_COUNT) { SetScale(SCALES[id - ID_SCALE_BASE]); return 0; }
+        if (id >= ID_LAYER_BASE && id <= ID_LAYER_BASE + 2) {
+            g_desktop = id == ID_LAYER_BASE + 2;
+            IniSetInt(L"General", L"DesktopOnly", g_desktop);
+            if (!g_desktop) { g_top = id == ID_LAYER_BASE; IniSetInt(L"General", L"TopMost", g_top); }
+            UpdateLayerHook();
+            return 0;
+        }
         switch (id) {
         case ID_REFRESH: LoadConfig(); g_bgCachePath.clear(); RefreshAll(true); break;
         case ID_COMPACT: ToggleCompact(); break;
@@ -1955,10 +2126,6 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             SetWindowTextW(hw, L"Usage Monitor");
             RedrawLayered();
             break;
-        case ID_TOP:
-            g_top = !g_top; IniSetInt(L"General", L"TopMost", g_top);
-            SetWindowPos(hw, g_top ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            break;
         case ID_AUTORUN: SetAutorun(!AutorunEnabled()); break;
         case ID_CONFIG: ShellExecuteW(hw, L"open", L"notepad.exe", (L"\"" + g_ini + L"\"").c_str(), nullptr, SW_SHOWNORMAL); break;
         case ID_FOLDER: ShellExecuteW(hw, L"open", g_dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
@@ -1971,7 +2138,14 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case WM_MOUSEACTIVATE:
+        if (g_desktop) return MA_NOACTIVATE;
+        break;
+    case WM_WINDOWPOSCHANGING:   // 桌面模式下，点击、拖动、弹菜单都不改变层级
+        if (g_desktop && !g_placing) ((WINDOWPOS*)lp)->flags |= SWP_NOZORDER;
+        break;
     case WM_TIMER: {
+        if (wp == 2) { KillTimer(hw, 2); ApplyLayer(); return 0; }
         ULONGLONG now = GetTickCount64();
         for (int i = 0; i < (int)g_src.size(); ++i) {
             Source& s = g_src[i];
@@ -2023,7 +2197,7 @@ static void EnableEcoQoS() {
 static int RenderSnapshot(const wchar_t* path) {
     for (int i = 0; i < (int)g_src.size(); ++i) {
         if (!g_src[i].enabled) continue;
-        if (g_src[i].kind == KIND_CLI) RefreshPath();
+        if (g_src[i].kind == KIND_CLI || g_src[i].kind == KIND_CODEX) RefreshPath();
         Result r = DoFetch(MakeTask(i, true));
         ApplyResult(g_src[i], std::move(r));
     }
@@ -2069,9 +2243,10 @@ static int DumpResults(const wchar_t* path) {
     std::wstring o;
     for (int i = 0; i < (int)g_src.size(); ++i) {
         if (!g_src[i].enabled) continue;
+        if (g_src[i].kind == KIND_CLI || g_src[i].kind == KIND_CODEX) RefreshPath();
         Result r = DoFetch(MakeTask(i, true));
         o += g_src[i].title + (r.ok ? L"\tok" : L"\tfail\t" + r.status);
-        if (r.ok) for (auto& it : r.items) o += L"\t" + it.valueText + L"\t" + it.subText + L"\t" + r.extra;
+        if (r.ok) for (auto& it : r.items) o += L"\t" + (it.valueText.empty() ? it.label + L" " + std::to_wstring(std::lround(it.remain)) + L"%" : it.valueText) + L"\t" + it.subText + L"\t" + r.extra;
         o += L"\n";
     }
     std::string u = ToUtf8(o);
@@ -2104,7 +2279,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmdLine, int) {
         return RenderSnapshot(argv[2]);
     }
 
-    HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Local\\UsageWidget_SingleInstance");
+    HANDLE mtx = CreateMutexW(nullptr, TRUE, (L"Local\\UsageWidget_SingleInstance" + GetEnvStr(L"USAGEWIDGET_INSTANCE")).c_str());   // 环境变量供测试与正式实例并存
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
     EnableEcoQoS();
 
@@ -2120,15 +2295,16 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmdLine, int) {
     if (x == -1 || !mon) {
         RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
         UINT d = GetDpiForSystem();
-        x = wa.right - MulDiv(g_width + 24, d, 96); y = wa.top + MulDiv(24, d, 96);
+        x = wa.right - MulDiv(g_width * g_scale / 100 + 24, d, 96); y = wa.top + MulDiv(24, d, 96);
     }
-    g_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED | (g_top ? WS_EX_TOPMOST : 0),
+    g_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED | (g_top && !g_desktop ? WS_EX_TOPMOST : 0),
         wc.lpszClassName, Tr(L"额度监控", L"Usage Monitor"), WS_POPUP, x, y, 280, 120, nullptr, nullptr, hi, nullptr);
     g_dpi = GetDpiForWindow(g_hwnd);
     MakeFonts();
 
     Relayout();
     ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
+    UpdateLayerHook();
     RefreshAll(true);
     SetCoalescableTimer(g_hwnd, 1, 30000, nullptr, 5000);   // 30 s，允许 5 s 合并以减少唤醒
 

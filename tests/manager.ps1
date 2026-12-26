@@ -42,6 +42,7 @@ function Pick($i) { [void][W]::Send([W]::GetDlgItem($m, 15), 0x14E, $i, 0); [voi
 function Shot($h, $name) { $r = New-Object W+R; [void][W]::GetWindowRect($h, [ref]$r); $b = [Drawing.Bitmap]::new($r.Rt - $r.L, $r.B - $r.T); $g = [Drawing.Graphics]::FromImage($b); $dc = $g.GetHdc(); [void][W]::PrintWindow($h, $dc, 2); $g.ReleaseHdc($dc); $b.Save("$Shots\$name.png"); $g.Dispose(); $b.Dispose(); $r.B - $r.T }
 function Assert($c, $msg) { if (-not $c) { throw "FAIL: $msg" } else { "ok  $msg" } }
 function Tested { Wait-For 'test result' { $t = Get-Text 20; if ($t -and $t -notmatch '查询中') { $t } } }
+$env:USAGEWIDGET_INSTANCE = 'manager-test'   # 不与正在使用的悬浮窗冲突
 $p = Start-Process "$dir\UsageWidget.exe" -PassThru
 try {
   $w = Wait-For 'widget' { [W]::Find($dir, 'UsageWidgetWnd') }
@@ -65,6 +66,21 @@ try {
   Start-Sleep -Milliseconds 900
   $h3 = Shot $w 'live-three'; Assert ($h3 -gt $h0) "悬浮窗已自动更新 ($h0 -> $h3 px)"
   $ini = [IO.File]::ReadAllText("$dir\UsageWidget.ini"); Assert (-not $ini.Contains($Key) -and $ini.Contains('我的中转站')) '配置无明文 Key，中文正常'
+  # 粘贴测试：只在剪贴板为文字或空时进行，结束后还原
+  Add-Type -AssemblyName System.Windows.Forms
+  $clip = [Windows.Forms.Clipboard]; $data = $clip::GetDataObject()
+  if (-not $data -or $data.GetFormats().Count -eq 0 -or $clip::ContainsText()) {
+    $old = $clip::GetText(); $tpl = [IO.File]::ReadAllText("$PSScriptRoot\user-template.js")
+    try {
+      Click 11; Pick 1; Set-Text 13 "$Url/ok/v1/"; Set-Text 14 $Key
+      $clip::SetText($tpl); [void][W]::Send([W]::GetDlgItem($m, 16), 0x302, 0, 0)
+      $once = Get-Text 16; [void][W]::Send([W]::GetDlgItem($m, 16), 0x102, 0x16, 0)
+      Assert ($once -eq (Get-Text 16) -and ($once -replace '\s') -eq ($tpl -replace '\s')) '粘贴模板会替换原内容，重复粘贴也不叠加'
+      Assert ([W]::Send([W]::GetDlgItem($m, 15), 0x147, 0, 0) -eq [IntPtr]2) '粘贴后自动切到自定义'
+      Click 30; Assert ((Tested) -match '\$12\.34') "测试查询粘贴的模板: $(Get-Text 20)"
+    } finally { if ($old) { $clip::SetText($old) } else { $clip::Clear() } }
+    [void][W]::Send([W]::GetDlgItem($m, 10), 0x186, 2, 0); [void][W]::Send($m, 0x111, [IntPtr]((1 -shl 16) -bor 10), [W]::GetDlgItem($m, 10))
+  } else { 'skip 剪贴板中有非文字内容，跳过粘贴测试' }
   Click 31; Assert ((Get-Text 31) -match '确认') '删除需要二次确认'
   Click 31; Assert (-not (Test-Path "$dir\sites\3.js")) '删除站点 3'
   Start-Sleep -Milliseconds 500; $h2 = Shot $w 'live-two'; Assert ($h2 -lt $h3) '悬浮窗已移除该站点'

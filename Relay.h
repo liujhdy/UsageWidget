@@ -254,7 +254,12 @@ static bool RelayQuery(const SiteCfg& c, const std::wstring& wkey, Result& r, Re
     const double divisor = c.divisor > 0 ? c.divisor : RELAY_DIVISOR;
 
     std::string js; std::wstring jsErr;
-    auto tplErr = [&](const std::wstring& m) { e = { L"模板有误：" + m, L"Template error: " + m }; return false; };
+    auto tplErr = [&](const std::wstring& m) {
+        size_t first = code.find("extractor");
+        if (c.tpl == L"custom" && m.find(L"not a function") != std::wstring::npos && first != std::string::npos && code.find("extractor", first + 1) != std::string::npos) {
+            e = { L"模板框里有多个模板，请只保留一个", L"More than one template; keep only one" }; return false;
+        }
+        e = { L"模板有误：" + m, L"Template error: " + m }; return false; };
     if (!RelayJs(code, "(() => { const r = __t.request, b = r.body; return JSON.stringify({ url: String(r.url), method: String(r.method ?? 'GET').toUpperCase(),"
             " headers: Object.entries(r.headers ?? {}).map(([k, v]) => [k, String(v)]), body: b == null ? '' : typeof b === 'string' ? b : JSON.stringify(b) }); })()",
             "null", divisor, js, jsErr)) return tplErr(jsErr);
@@ -281,7 +286,7 @@ static bool RelayQuery(const SiteCfg& c, const std::wstring& wkey, Result& r, Re
     if (status < 200 || status >= 300) {
         const wchar_t *zh = L"请求失败", *en = L"Request failed";
         if (status == 401 || status == 403) { zh = L"Key 无效或无权限"; en = L"Key invalid or not allowed"; }
-        else if (status == 404) { zh = L"接口不存在，可能选错模板"; en = L"No such endpoint; wrong template?"; }
+        else if (status == 404) { zh = L"该站点接口不存在，请换一个查询模板"; en = L"No such endpoint on this site; try another template"; }
         else if (status == 429) { zh = L"请求太频繁"; en = L"Rate limited"; }
         else if (status >= 500) { zh = L"站点服务器出错"; en = L"Site server error"; }
         std::wstring tail = L" (" + std::to_wstring(status) + L")" + (srv.empty() ? L"" : L"：" + srv);

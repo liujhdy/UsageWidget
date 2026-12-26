@@ -33,6 +33,8 @@ async function dump(sites) {
   fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   return { lines, ini };
 }
+// 在 JS 里自行处理 {{baseUrl}} 的写法
+const USER = '({ request: { url: "{{baseUrl}}".replace(/\\/+$/, "").replace(/\\/v1$/, "") + "/v1/usage", method: "GET", headers: { "Authorization": "Bearer {{apiKey}}" } }, extractor: function(response) { return { remaining: response?.remaining, unit: response?.unit ?? "USD" }; } })';
 const at = (scene) => `${srv.url}/${scene}`;
 
 test.describe('relay', { concurrency: true }, () => {
@@ -69,9 +71,12 @@ test('自定义模板：原样粘贴可用，隔离，不外发 Key，不卡死'
     { BaseUrl: at('ok'), code: `({ request: { url: "{{baseUrl}}/v1/usage", headers: { "X": "a\\r\\nB: c" } }, ${ext} })` },
     { BaseUrl: at('ok'), code: `({ request: { url: "{{baseUrl}}/v1/usage", headers: { Authorization: "Bearer {{apiKey}}" } }, extractor: () => { const f = () => f(); return f(); } })` },
     { BaseUrl: at('ok'), code: '({})' },
+    { BaseUrl: at('ok'), code: USER + USER },
+    { BaseUrl: at('ok/v1/'), code: USER },
   ]);
+  assert.deepEqual(lines.pop().slice(1, 3), ['ok', '$12.34']);
   assert.deepEqual(lines[0].slice(1, 3), ['ok', '$12.34']);
-  [/已拦截/, /执行超时/, /模板有误/, /模板有误/, /解析失败/, /模板有误/].forEach((re, i) => assert.match(lines[i + 1][2], re));
+  [/已拦截/, /执行超时/, /模板有误/, /模板有误/, /解析失败/, /模板有误/, /多个模板/].forEach((re, i) => assert.match(lines[i + 1][2], re));
 });
 test('服务器无响应时超时', async () => {
   const { lines } = await dump([{ BaseUrl: at('slow') }]);

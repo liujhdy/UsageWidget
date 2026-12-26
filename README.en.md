@@ -68,7 +68,7 @@ An ultra-lightweight native Win32 desktop widget for Windows to monitor AI codin
 
   | Service | Data Source | Displayed Metrics |
   | --- | --- | --- |
-  | **Codex** | Live endpoint `chatgpt.com/backend-api/wham/usage` (falls back to `~/.codex/sessions` logs on failure) | `5h` & `Weekly` remaining % and reset countdown |
+  | **Codex** | Official CLI `codex app-server` (falls back to the live API, then local `~/.codex/sessions` logs) | `5h` / `Weekly` remaining % and reset countdown |
   | **Antigravity** | Official CLI `agy usage --json` | `Gemini 5h / Weekly` and `Claude 5h / Weekly` |
   | **Meta Muse** | CLI `muse usage --json`, or a local `muse-usage.json` updated by a scheduled task | `Weekly` (with reset countdown) & `Permanent` (remaining / total tokens) |
   | **DeepSeek** | Official API `api.deepseek.com/user/balance` | Balance (`¥` / `$`), bonus & top-up details (optional `Budget` bar) |
@@ -77,6 +77,8 @@ An ultra-lightweight native Win32 desktop widget for Windows to monitor AI codin
 - **Live right-click menu** (persisted automatically to `UsageWidget.ini`):
   - **Compact / Expanded view**: Click the top-right `▾` / `▴` chevron or toggle from the menu; anchors to the nearest screen edges so it never clips off-screen
   - **Refresh interval**: `1 / 3 / 5 / 10 / 15 / 30 / 60` min presets (double-click to refresh immediately)
+  - **Size**: `75%` to `200%`, or `Ctrl` + wheel in 5% steps (`Scale=`, 50-300)
+  - **Window layer**: always on top / normal / desktop only (below other windows, visible when you press `Win+D`)
   - **Provider toggles**: Show / hide any service (keeps at least 1 visible)
   - **Custom order**: Move up / down / to top / to bottom (`[General] Order=`)
   - **Appearance**: Dark / Light theme, custom background image (PNG / JPG / BMP / WebP, cover-cropped), background opacity (`100%`–`0%`)
@@ -90,7 +92,7 @@ An ultra-lightweight native Win32 desktop widget for Windows to monitor AI codin
 
 1. Download `UsageWidget.exe` from [Releases](https://github.com/KaN9M1/UsageWidget/releases/latest), place it in any folder, and run it (`UsageWidget.ini` is created automatically on first launch).
 2. Configure the providers you want to monitor (double-click the widget to refresh after changes):
-   - **Codex**: Automatically reads `%USERPROFILE%\.codex\auth.json` when Codex is signed in locally.
+   - **Codex**: Install and sign in to the Codex CLI (`codex login`). Change the command with `[Codex] Command=`; leave it empty to use only the live API and local logs.
    - **Antigravity**: Install and sign in to Antigravity CLI (`agy` v1.5.22+).
    - **Meta Muse**: See [Meta Muse Data Source & Scheduled JSON](#meta-muse-data-source--scheduled-json) below.
    - **DeepSeek**: Set `ApiKey=` under `[DeepSeek]` in `UsageWidget.ini`, or set the `DEEPSEEK_API_KEY` environment variable (recommended). Optional `LowBalance=10` and `Budget=0` (`>0` enables a ratio bar).
