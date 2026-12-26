@@ -13,6 +13,6 @@ if "%VSDIR%"=="" (
 call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 cd /d "%~dp0"
 rc /nologo UsageWidget.rc || exit /b 1
-cl /nologo /O1 /GL /MT /EHsc /utf-8 /W3 /DUNICODE /D_UNICODE UsageWidget.cpp UsageWidget.res /Fe:UsageWidget.exe /link /LTCG /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF || exit /b 1
-del /q *.obj *.res 2>nul
+cl /nologo /O1 /GL /MT /EHsc /utf-8 /W3 /DUNICODE /D_UNICODE UsageWidget.cpp UsageWidget.res /Fe:UsageWidgetLocal.exe /link /LTCG /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF || exit /b 1
+del /q UsageWidget.obj UsageWidget.res 2>nul
 echo Build OK

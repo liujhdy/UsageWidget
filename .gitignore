@@ -15,3 +15,11 @@ muse-usage.json
 # Temporary previews / logs
 *.bmp
 *.log
+
+# UsageWidget Local runtime and local development files
+UsageWidgetLocal.ini
+claude.json
+*.tmp
+.env
+.env.*
+__pycache__/

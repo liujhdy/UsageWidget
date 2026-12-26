@@ -1,9 +1,6 @@
-// UsageWidget - 额度监控桌面小部件 (Codex / Antigravity / Meta Muse)
-// 原生 Win32 + GDI，单文件，静态 CRT。
-// 数据源：
-//   Codex       : 读取 %USERPROFILE%\.codex\sessions\YYYY\MM\DD\*.jsonl 末尾的 rate_limits（纯本地，零网络）
-//   Antigravity : 官方命令 `agy usage --json`
-//   Meta Muse   : `muse usage --json`（可在 ini 中修改）
+// UsageWidget Local | Based on KaN9M1/UsageWidget c424201, see LICENSE
+// Codex App Server via stdio, Claude Code status line, official CLI tools,
+// and opt-in DeepSeek balance API. No subscription credential files.
 // 构建: build.bat
 
 #define WIN32_LEAN_AND_MEAN
@@ -25,6 +22,7 @@
 #include <ctime>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -64,7 +62,8 @@ struct JParser {
         else { o += (char)(0xF0 | (cp >> 18)); o += (char)(0x80 | ((cp >> 12) & 0x3F)); o += (char)(0x80 | ((cp >> 6) & 0x3F)); o += (char)(0x80 | (cp & 0x3F)); }
     }
     bool hex4(unsigned& v) {
-        if (e - p < 4) return false; v = 0;
+        if (e - p < 4) return false;
+        v = 0;
         for (int i = 0; i < 4; ++i) {
             char c = *p++; v <<= 4;
             if (c >= '0' && c <= '9') v |= c - '0';
@@ -297,55 +296,15 @@ static void Extract(const JVal& v, const std::string& ctx, const std::string& pa
 struct Result {
     std::vector<Item> items;
     std::wstring status, statusEn, extra, extraEn;
-    bool ok = false, unchanged = false;
+    bool ok = false;
     time_t dataTime = 0;
-    std::wstring codexPath; FILETIME codexMt = {};
 };
 
-struct FileInfo { std::wstring path; FILETIME mt; };
-
-static std::vector<std::wstring> ListNames(const std::wstring& dir, bool wantDirs, const wchar_t* pat) {
-    std::vector<std::wstring> r;
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileExW((dir + L"\\" + pat).c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
-    if (h == INVALID_HANDLE_VALUE) return r;
-    do {
-        bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-        if (isDir != wantDirs || fd.cFileName[0] == L'.') continue;
-        r.push_back(fd.cFileName);
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
-    std::sort(r.begin(), r.end(), std::greater<std::wstring>());
-    return r;
-}
-
-static std::vector<FileInfo> CodexCandidates(const std::wstring& base, size_t want) {
-    std::vector<FileInfo> out;
-    for (auto& y : ListNames(base, true, L"*")) {
-        for (auto& m : ListNames(base + L"\\" + y, true, L"*")) {
-            for (auto& d : ListNames(base + L"\\" + y + L"\\" + m, true, L"*")) {
-                std::wstring dir = base + L"\\" + y + L"\\" + m + L"\\" + d;
-                std::vector<FileInfo> day;
-                WIN32_FIND_DATAW fd;
-                HANDLE h = FindFirstFileExW((dir + L"\\*.jsonl").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0);
-                if (h != INVALID_HANDLE_VALUE) {
-                    do { if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) day.push_back({ dir + L"\\" + fd.cFileName, fd.ftLastWriteTime }); }
-                    while (FindNextFileW(h, &fd));
-                    FindClose(h);
-                }
-                std::sort(day.begin(), day.end(), [](const FileInfo& a, const FileInfo& b) { return CompareFileTime(&a.mt, &b.mt) > 0; });
-                for (auto& f : day) out.push_back(f);
-                if (out.size() >= want) return out;
-            }
-        }
-    }
-    return out;
-}
-
 static bool ReadFileRange(const std::wstring& path, size_t maxTail, std::string& buf, bool& whole) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER sz; GetFileSizeEx(h, &sz);
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0) { CloseHandle(h); return false; }
     size_t n = (size_t)std::min<long long>(sz.QuadPart, (long long)maxTail);
     whole = (long long)n == sz.QuadPart;
     LARGE_INTEGER off; off.QuadPart = sz.QuadPart - n;
@@ -356,83 +315,6 @@ static bool ReadFileRange(const std::wstring& path, size_t maxTail, std::string&
     buf.resize(done);
     CloseHandle(h);
     return true;
-}
-
-static bool FindRateLimits(const std::string& buf, Result& r) {
-    const std::string key = "\"rate_limits\":{";
-    size_t pos = std::string::npos;
-    while ((pos = buf.rfind(key, pos)) != std::string::npos) {
-        size_t ls = buf.rfind('\n', pos); ls = (ls == std::string::npos) ? 0 : ls + 1;
-        size_t le = buf.find('\n', pos); if (le == std::string::npos) le = buf.size();
-        JVal root; JParser P{ buf.data() + ls, buf.data() + le };
-        if (P.parse(root)) {
-            const JVal* pl = root.get("payload");
-            const JVal* rl = pl ? pl->get("rate_limits") : nullptr;
-            if (rl && rl->t == JVal::Obj) {
-                std::vector<Item> items;
-                Extract(*rl, "", "", items);
-                if (!items.empty()) {
-                    r.items = std::move(items);
-                    if (auto ts = root.get("timestamp")) r.dataTime = TimeOf(*ts);
-                    if (auto pt = rl->get("plan_type")) if (pt->t == JVal::Str) r.extra = ToWide(pt->s);
-                    return true;
-                }
-            }
-        }
-        if (pos == 0) break;
-        --pos;
-    }
-    return false;
-}
-
-static bool LoadCodexAuth(std::wstring& token, std::wstring& accountId) {
-    wchar_t prof[MAX_PATH];
-    if (!GetEnvironmentVariableW(L"USERPROFILE", prof, MAX_PATH)) return false;
-    std::wstring path = std::wstring(prof) + L"\\.codex\\auth.json";
-    std::string buf; bool whole = false;
-    if (!ReadFileRange(path, 1 << 20, buf, whole) || buf.empty()) return false;
-    JVal root; JParser P{ buf.data(), buf.data() + buf.size() };
-    if (!P.parse(root)) return false;
-    const JVal* toks = root.get("tokens");
-    if (!toks || toks->t != JVal::Obj) return false;
-    const JVal* at = toks->get("access_token");
-    if (!at || at->t != JVal::Str || at->s.empty()) return false;
-    token = ToWide(at->s);
-    const JVal* aid = toks->get("account_id");
-    if (aid && aid->t == JVal::Str && !aid->s.empty()) accountId = ToWide(aid->s);
-    return true;
-}
-
-static bool ExtractCodexWham(const JVal& root, Result& r) {
-    if (auto pt = root.get("plan_type")) if (pt->t == JVal::Str && !pt->s.empty()) r.extra = ToWide(pt->s);
-    const JVal* rl = root.get("rate_limit");
-    if (!rl || rl->t != JVal::Obj) return false;
-    auto addWin = [&](const char* key, const wchar_t* defZh, const wchar_t* defEn) {
-        const JVal* w = rl->get(key);
-        if (!w || w->t != JVal::Obj) return;
-        double used = NAN;
-        if (auto u = w->get("used_percent")) NumOf(*u, used);
-        if (std::isnan(used)) return;
-        double secs = -1;
-        if (auto ls = w->get("limit_window_seconds")) NumOf(*ls, secs);
-        Item it;
-        it.label = secs > 0 ? WindowLabelZh(secs / 60.0) : defZh;
-        it.labelEn = secs > 0 ? WindowLabelEn(secs / 60.0) : defEn;
-        it.remain = std::min(100.0, std::max(0.0, 100.0 - used));
-        time_t rst = 0;
-        if (auto ra = w->get("reset_at")) rst = TimeOf(*ra);
-        if (!rst) {
-            double after = -1;
-            if (auto rf = w->get("reset_after_seconds")) NumOf(*rf, after);
-            if (after >= 0) rst = time(nullptr) + (time_t)after;
-        }
-        it.reset = rst;
-        r.items.push_back(std::move(it));
-    };
-    addWin("primary_window", L"5小时", L"5h");
-    addWin("secondary_window", L"每周", L"Weekly");
-    if (r.items.empty()) Extract(*rl, "", "", r.items);
-    return !r.items.empty();
 }
 
 static bool WinHttpGet(const wchar_t* host, const wchar_t* path, const wchar_t* ua,
@@ -448,7 +330,9 @@ static bool WinHttpGet(const wchar_t* host, const wchar_t* path, const wchar_t* 
         HINTERNET hReq = WinHttpOpenRequest(hCon, L"GET", path,
             nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
         if (hReq) {
-            if (WinHttpSendRequest(hReq, extraHeaders.c_str(), (DWORD)extraHeaders.size(), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+            DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+            if (WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy)) &&
+                WinHttpSendRequest(hReq, extraHeaders.c_str(), (DWORD)extraHeaders.size(), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
                 WinHttpReceiveResponse(hReq, nullptr)) {
                 DWORD sz = sizeof(status);
                 WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
@@ -473,37 +357,6 @@ static bool WinHttpGet(const wchar_t* host, const wchar_t* path, const wchar_t* 
     return ok;
 }
 
-static bool FetchCodexApi(Result& r, std::wstring& errZh, std::wstring& errEn) {
-    std::wstring token, accountId;
-    if (!LoadCodexAuth(token, accountId)) { errZh = L"无 auth.json 令牌"; errEn = L"No auth.json token"; return false; }
-    std::wstring hdrs = L"Authorization: Bearer " + token + L"\r\nAccept: application/json\r\n";
-    if (!accountId.empty()) hdrs += L"ChatGPT-Account-Id: " + accountId + L"\r\n";
-    std::string body; DWORD status = 0;
-    if (!WinHttpGet(L"chatgpt.com", L"/backend-api/wham/usage", L"codex_cli_rs", hdrs, body, status)) {
-        wchar_t bz[64], be[64];
-        if (status == 401 || status == 403) {
-            swprintf_s(bz, L"登录失效(HTTP %lu)", status);
-            swprintf_s(be, L"Auth expired (HTTP %lu)", status);
-        } else if (status > 0) {
-            swprintf_s(bz, L"HTTP %lu", status);
-            swprintf_s(be, L"HTTP %lu", status);
-        } else {
-            wcscpy_s(bz, L"网络不可达");
-            wcscpy_s(be, L"Network unreachable");
-        }
-        errZh = bz; errEn = be;
-        return false;
-    }
-    JVal root; JParser P{ body.data(), body.data() + body.size() };
-    if (!P.parse(root) || !ExtractCodexWham(root, r)) {
-        errZh = L"接口格式变化"; errEn = L"Unexpected API format";
-        return false;
-    }
-    r.ok = true;
-    r.dataTime = time(nullptr);
-    return true;
-}
-
 static std::wstring GetEnvStr(const wchar_t* name) {
     DWORD n = GetEnvironmentVariableW(name, nullptr, 0);
     if (n <= 1) return L"";
@@ -520,17 +373,17 @@ static std::wstring CurrencySym(const std::string& cur) {
     return ToWide(cur) + L" ";
 }
 
-static Result FetchDeepSeek(const std::wstring& cfgKey, double lowBal, double budget) {
+static Result FetchDeepSeek(double lowBal, double budget) {
     Result r;
-    std::wstring key = cfgKey.empty() ? GetEnvStr(L"DEEPSEEK_API_KEY") : cfgKey;
+    std::wstring key = GetEnvStr(L"DEEPSEEK_API_KEY");
     if (key.empty()) {
-        r.status = L"请在 ini 填 ApiKey 或设 DEEPSEEK_API_KEY";
-        r.statusEn = L"Set ApiKey in ini or DEEPSEEK_API_KEY";
+        r.status = L"请设置 DEEPSEEK_API_KEY";
+        r.statusEn = L"Set DEEPSEEK_API_KEY";
         return r;
     }
     std::wstring hdrs = L"Authorization: Bearer " + key + L"\r\nAccept: application/json\r\n";
     std::string body; DWORD status = 0;
-    if (!WinHttpGet(L"api.deepseek.com", L"/user/balance", L"UsageWidget/1.0", hdrs, body, status)) {
+    if (!WinHttpGet(L"api.deepseek.com", L"/user/balance", L"UsageWidgetLocal/1.0", hdrs, body, status)) {
         wchar_t bz[64], be[64];
         if (status == 401 || status == 403) {
             swprintf_s(bz, L"API Key 无效(HTTP %lu)", status);
@@ -593,173 +446,281 @@ static Result FetchDeepSeek(const std::wstring& cfgKey, double lowBal, double bu
     return r;
 }
 
-static bool LoadClaudeToken(const std::wstring& credPath, const std::wstring& cfgToken, std::wstring& token) {
-    if (!cfgToken.empty()) { token = cfgToken; return true; }
-    token = GetEnvStr(L"CLAUDE_CODE_OAUTH_TOKEN");
-    if (!token.empty()) return true;
-    std::string buf; bool whole = false;
-    if (!ReadFileRange(credPath, 1 << 20, buf, whole) || buf.empty()) return false;
-    JVal root; JParser P{ buf.data(), buf.data() + buf.size() };
-    if (!P.parse(root)) return false;
-    const JVal* oauth = root.get("claudeAiOauth");
-    if (oauth && oauth->t == JVal::Obj) {
-        if (auto at = oauth->get("accessToken")) if (at->t == JVal::Str && !at->s.empty()) {
-            token = ToWide(at->s);
-            return true;
-        }
-    }
-    if (auto at = root.get("access_token")) if (at->t == JVal::Str && !at->s.empty()) {
-        token = ToWide(at->s);
-        return true;
-    }
-    return false;
+// BEGIN portable quota logic
+namespace Quota {
+struct Window {
+    int minutes;
+    double used;
+    long long reset;
+};
+using Windows = std::vector<Window>;
+
+static bool Decode(const std::string& data, JVal& root) {
+    JParser parser{data.c_str(), data.c_str()+data.size()};
+    if (!parser.parse(root)) return false;
+    parser.ws();
+    return parser.p == parser.e && root.t == JVal::Obj;
 }
 
-static Result FetchClaude(const std::wstring& credPath, const std::wstring& cfgToken) {
+static bool Number(const JVal* field, double low, double high) {
+    return field && field->t == JVal::Num && field->n >= low && field->n <= high;
+}
+
+static void Append(Windows& out, const JVal* w, int minutes, long long now) {
+    if (!w) return;
+    const bool codex = minutes == 0;
+    const auto used = w->get(codex ? "usedPercent" : "used_percentage");
+    const auto reset = w->get(codex ? "resetsAt" : "resets_at");
+    if (!Number(used, 0, 100) || !Number(reset, now+1, 32503680000LL)) return;
+    if (codex) {
+        const auto span = w->get("windowDurationMins");
+        if (!Number(span, 1, 525600) || span->n != std::floor(span->n)) return;
+        minutes = static_cast<int>(span->n);
+    }
+    out.push_back({minutes, used->n, static_cast<long long>(reset->n)});
+}
+
+static Windows Claude(const JVal& root, long long now) {
+    Windows out;
+    if (auto limits = root.get("rate_limits")) {
+        Append(out, limits->get("five_hour"), 300, now);
+        Append(out, limits->get("seven_day"), 10080, now);
+    }
+    return out;
+}
+
+// Persist only validated numbers. Never serialize the original status line.
+static std::string Cache(const Windows& wins, long long now) {
+    std::string data = "{\"at\":" + std::to_string(now) + ",\"rate_limits\":{";
+    for (size_t i=0; i<wins.size(); ++i) {
+        const auto& w = wins[i];
+        if (i) data += ",";
+        data += w.minutes == 300 ? "\"five_hour\":" : "\"seven_day\":";
+        data += "{\"used_percentage\":" + std::to_string(w.used)
+              + ",\"resets_at\":" + std::to_string(w.reset) + "}";
+    }
+    return data + "}}";
+}
+
+static Windows ReadCache(const std::string& data, long long now, long long& timestamp) {
+    JVal root;
+    if (!Decode(data, root)) return {};
+    const auto at = root.get("at");
+    if (!Number(at, now-3600, now)) return {};
+    timestamp = static_cast<long long>(at->n);
+    return Claude(root, now);
+}
+
+static const char init[] = R"({"method":"initialize","id":1,"params":{"clientInfo":{"name":"usage_widget_local","title":"UsageWidget Local","version":"1.0.0"}}})" "\n";
+static const char request[] = R"({"method":"initialized","params":{}})" "\n"
+    R"({"method":"account/rateLimits/read","id":2})" "\n";
+
+struct Rpc {
+    enum Step { WaitInit, WaitQuota, Done, Failed } step = WaitInit;
+    Windows windows;
+    void Line(const std::string& data, long long now) {
+        if (step == Done || step == Failed) return;
+        JVal msg;
+        if (!Decode(data, msg) || msg.get("method")) return;
+        const auto id = msg.get("id");
+        if (!id || id->t != JVal::Num || id->n != (step == WaitInit ? 1 : 2)) return;
+        auto result = msg.get("result");
+        if (msg.get("error") || !result || result->t != JVal::Obj) { step = Failed; return; }
+        if (step == WaitInit) { step = WaitQuota; return; }
+        auto limits = result->get("rateLimits");
+        if (auto map = result->get("rateLimitsByLimitId"))
+            if (auto bucket = map->get("codex")) limits = bucket;
+        if (limits) {
+            Append(windows, limits->get("primary"), 0, now);
+            Append(windows, limits->get("secondary"), 0, now);
+        }
+        step = windows.empty() ? Failed : Done;
+    }
+};
+}
+// END portable quota logic
+
+static Result FromWindows(const Quota::Windows& windows, time_t at) {
     Result r;
-    std::wstring token;
-    if (!LoadClaudeToken(credPath, cfgToken, token)) {
-        r.status = L"未登录 Claude（运行 claude login 或填 Token）";
-        r.statusEn = L"Not signed in (claude login or set Token)";
-        return r;
+    for (const auto& w : windows) {
+        Item item;
+        item.label = WindowLabelZh(w.minutes);
+        item.labelEn = WindowLabelEn(w.minutes);
+        item.remain = 100.0 - w.used;
+        item.reset = static_cast<time_t>(w.reset);
+        r.items.push_back(item);
     }
-    std::wstring hdrs = L"Authorization: Bearer " + token
-        + L"\r\nanthropic-beta: oauth-2025-04-20\r\nAccept: application/json\r\n";
-    std::string body; DWORD status = 0;
-    if (!WinHttpGet(L"api.anthropic.com", L"/api/oauth/usage", L"claude-code/2.0.31", hdrs, body, status)) {
-        wchar_t bz[96], be[96];
-        if (status == 401 || status == 403) {
-            swprintf_s(bz, L"登录失效(HTTP %lu)，请重新 claude login", status);
-            swprintf_s(be, L"Auth expired (HTTP %lu), re-run claude login", status);
-        } else if (status == 429) {
-            wcscpy_s(bz, L"请求过于频繁(HTTP 429)");
-            wcscpy_s(be, L"Rate limited (HTTP 429)");
-        } else if (status > 0) {
-            swprintf_s(bz, L"请求失败(HTTP %lu)", status);
-            swprintf_s(be, L"Request failed (HTTP %lu)", status);
-        } else {
-            wcscpy_s(bz, L"网络不可达");
-            wcscpy_s(be, L"Network unreachable");
-        }
-        r.status = bz; r.statusEn = be;
-        return r;
-    }
-    JVal root; JParser P{ body.data(), body.data() + body.size() };
-    if (!P.parse(root)) { r.status = L"接口返回格式异常"; r.statusEn = L"Invalid API response"; return r; }
-    auto addBucket = [&](const char* key, const wchar_t* labelZh, const wchar_t* labelEn) {
-        const JVal* obj = root.get(key);
-        if (!obj || obj->t != JVal::Obj) return;
-        double used = NAN;
-        if (auto u = obj->get("utilization")) NumOf(*u, used);
-        if (std::isnan(used)) return;
-        Item it;
-        it.label = labelZh; it.labelEn = labelEn;
-        it.remain = std::min(100.0, std::max(0.0, 100.0 - used));
-        if (auto rt = obj->get("resets_at")) it.reset = TimeOf(*rt);
-        r.items.push_back(std::move(it));
-    };
-    addBucket("five_hour", L"5小时", L"5h");
-    addBucket("seven_day", L"每周", L"Weekly");
-    addBucket("seven_day_opus", L"Opus 每周", L"Opus Weekly");
-    addBucket("seven_day_sonnet", L"Sonnet 每周", L"Sonnet Weekly");
-    if (const JVal* ex = root.get("extra_usage")) if (ex->t == JVal::Obj) {
-        bool en = false;
-        if (auto e = ex->get("is_enabled")) if (e->t == JVal::Bool) en = e->b;
-        double used = NAN;
-        if (en) if (auto u = ex->get("utilization")) NumOf(*u, used);
-        if (en && !std::isnan(used)) {
-            Item it;
-            it.label = L"额外额度"; it.labelEn = L"Extra Usage";
-            it.remain = std::min(100.0, std::max(0.0, 100.0 - used));
-            r.items.push_back(std::move(it));
-        }
-    }
-    if (r.items.empty()) { r.status = L"接口中暂无额度信息"; r.statusEn = L"No quota data in response"; return r; }
-    r.ok = true;
-    r.dataTime = time(nullptr);
+    r.ok = !r.items.empty();
+    r.dataTime = at;
     return r;
 }
 
-static Result FetchCodex(const std::wstring& base, const std::wstring& lastPath, FILETIME lastMt) {
-    // 优先走实时接口（读取 auth.json 的令牌查询 chatgpt.com/backend-api/wham/usage）
-    Result apiRes; std::wstring errZh, errEn;
-    if (FetchCodexApi(apiRes, errZh, errEn)) return apiRes;
+static std::wstring ClaudeDir() {
+    auto base = GetEnvStr(L"LOCALAPPDATA");
+    return base.empty() ? L"" : base + L"\\UsageWidgetLocal";
+}
 
-    // 实时查询失败时回退到本地会话日志，并诚实标注来源
+static int StatusLine() {
+    const auto dir = ClaudeDir();
+    if (dir.empty()) return 1;
+    std::string input;
+    DWORD got = 0;
+    char buf[4096];
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    if (GetFileType(in) != FILE_TYPE_PIPE && GetFileType(in) != FILE_TYPE_DISK) return 1;
+    while (ReadFile(in, buf, sizeof(buf), &got, nullptr) && got) {
+        input.append(buf, got);
+        if (input.size() > (1u << 20)) return 1;
+    }
+    JVal root;
+    if (!Quota::Decode(input, root)) return 1;
+    const auto now = time(nullptr);
+    const auto wins = Quota::Claude(root, now);
+    const auto data = Quota::Cache(wins, now);
+    if (!CreateDirectoryW(dir.c_str(), nullptr) && GetLastError()!=ERROR_ALREADY_EXISTS) return 1;
+    const auto path = dir + L"\\claude.json";
+    const auto tmp = path + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return 1;
+    DWORD n = 0;
+    BOOL ok = WriteFile(h, data.data(), (DWORD)data.size(), &n, nullptr);
+    CloseHandle(h);
+    if (!ok || n != data.size() || !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp.c_str());
+        return 1;
+    }
+    std::string msg = wins.empty() ? "Claude: waiting for quota" : "Claude remaining";
+    for (auto& w : wins) {
+        msg += w.minutes == 300 ? "  5h " : "  7d ";
+        msg += std::to_string(std::lround(100.0 - w.used)) + "%";
+    }
+    msg += "\n";
+    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), msg.data(), (DWORD)msg.size(), &n, nullptr);
+    return 0;
+}
+
+static Result FetchClaude() {
+    const auto dir = ClaudeDir();
+    std::string data;
+    bool whole = false;
+    long long at = 0;
+    if (!dir.empty() && ReadFileRange(dir + L"\\claude.json", 4096, data, whole) && whole) {
+        auto windows = Quota::ReadCache(data, time(nullptr), at);
+        if (!windows.empty()) return FromWindows(windows, static_cast<time_t>(at));
+    }
     Result r;
-    auto c = CodexCandidates(base, 8);
-    if (c.empty()) {
-        r.status = errZh + L"，且无本地日志";
-        r.statusEn = errEn + L", no local logs";
-        return r;
-    }
-    r.codexPath = c[0].path; r.codexMt = c[0].mt;
-    for (auto& f : c) {
-        std::string buf; bool whole;
-        if (!ReadFileRange(f.path, 1 << 20, buf, whole)) continue;
-        if (FindRateLimits(buf, r)) {
-            r.ok = true;
-            r.status = L"实时失败(" + errZh + L")，已用本地";
-            r.statusEn = L"Live failed (" + errEn + L"), using local";
-            return r;
-        }
-        if (!whole && ReadFileRange(f.path, 64u << 20, buf, whole) && FindRateLimits(buf, r)) {
-            r.ok = true;
-            r.status = L"实时失败(" + errZh + L")，已用本地";
-            r.statusEn = L"Live failed (" + errEn + L"), using local";
-            return r;
-        }
-    }
-    r.status = errZh + L"，且本地无额度记录";
-    r.statusEn = errEn + L", no quota in logs";
+    r.status = L"等待 Claude Code 状态栏更新";
+    r.statusEn = L"Waiting for Claude Code status line";
     return r;
 }
 
-static bool RunCapture(const std::wstring& cmd, std::string& out, DWORD& code, bool& timedOut, DWORD timeoutMs) {
+struct OwnedHandle {
+    HANDLE value = nullptr;
+    OwnedHandle() = default;
+    OwnedHandle(const OwnedHandle&) = delete;
+    OwnedHandle& operator=(const OwnedHandle&) = delete;
+    void close() {
+        if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value);
+        value = nullptr;
+    }
+    ~OwnedHandle() { close(); }
+};
+
+static bool SendLine(HANDLE h, const char* data) {
+    DWORD n = 0;
+    return WriteFile(h, data, (DWORD)strlen(data), &n, nullptr) && n == strlen(data);
+}
+
+// Commands come from compiled constants only. Serialize startup so parallel
+// children do not inherit another CLI's pipe handles.
+static bool RunCapture(const std::wstring& cmd, std::string& out, DWORD& code,
+                       bool& timedOut, DWORD timeoutMs, Quota::Rpc* rpc = nullptr) {
+    static std::mutex launch;
+    std::unique_lock<std::mutex> lock(launch);
+    OwnedHandle rd, wr, input, send, nul, job, process, thread;
     SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
-    HANDLE rd, wr;
-    if (!CreatePipe(&rd, &wr, &sa, 0)) return false;
-    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    if (!CreatePipe(&rd.value, &wr.value, &sa, 0) ||
+        !SetHandleInformation(rd.value, HANDLE_FLAG_INHERIT, 0) ||
+        !CreatePipe(&input.value, &send.value, &sa, 0) ||
+        !SetHandleInformation(send.value, HANDLE_FLAG_INHERIT, 0)) return false;
+    nul.value = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            &sa, OPEN_EXISTING, 0, nullptr);
+    if (nul.value == INVALID_HANDLE_VALUE) return false;
     STARTUPINFOW si{ sizeof(si) };
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
-    si.hStdInput = nul; si.hStdOutput = wr; si.hStdError = wr;
-    wchar_t comspec[MAX_PATH];
-    if (!GetEnvironmentVariableW(L"ComSpec", comspec, MAX_PATH)) wcscpy_s(comspec, L"cmd.exe");
-    std::wstring cl = L"\"" + std::wstring(comspec) + L"\" /d /s /c \"" + cmd + L"\"";
-    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = input.value; si.hStdOutput = wr.value; si.hStdError = nul.value;
+    wchar_t sys[MAX_PATH];
+    auto len = GetSystemDirectoryW(sys, MAX_PATH);
+    if (!len || len >= MAX_PATH) return false;
+    const auto shell = std::wstring(sys) + L"\\cmd.exe";
+    std::wstring cl = L"\"" + shell + L"\" /d /s /c \"" + cmd + L"\"";
+    job.value = CreateJobObjectW(nullptr, nullptr);
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = {};
     li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof(li));
+    if (!job.value || !SetInformationJobObject(job.value, JobObjectExtendedLimitInformation, &li, sizeof(li))) return false;
     PROCESS_INFORMATION pi = {};
-    BOOL ok = CreateProcessW(nullptr, &cl[0], nullptr, nullptr, TRUE,
-        CREATE_NO_WINDOW | CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS, nullptr, nullptr, &si, &pi);
-    CloseHandle(wr);
-    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
-    if (!ok) { CloseHandle(rd); CloseHandle(job); return false; }
-    AssignProcessToJobObject(job, pi.hProcess);
-    ResumeThread(pi.hThread); CloseHandle(pi.hThread);
-    ULONGLONG t0 = GetTickCount64();
-    char buf[4096]; int idleAfterExit = 0; timedOut = false;
+    if (!CreateProcessW(shell.c_str(), &cl[0], nullptr, nullptr, TRUE,
+            CREATE_NO_WINDOW | CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS,
+            nullptr, sys, &si, &pi)) return false;
+    process.value = pi.hProcess; thread.value = pi.hThread;
+    input.close(); wr.close(); nul.close();
+    lock.unlock();
+    if (!AssignProcessToJobObject(job.value, process.value) || ResumeThread(thread.value)==(DWORD)-1) {
+        TerminateProcess(process.value, 1);
+        return false;
+    }
+    if (!rpc) send.close();
+    else if (!SendLine(send.value, Quota::init)) return false;
+    const auto start = GetTickCount64();
+    char buf[4096];
+    size_t total = 0;
     for (;;) {
+        if (GetTickCount64() - start > timeoutMs) { timedOut = true; break; }
         DWORD avail = 0;
-        if (!PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr)) break;
-        if (avail) {
-            DWORD n = 0;
-            if (!ReadFile(rd, buf, std::min<DWORD>(avail, sizeof(buf)), &n, nullptr) || !n) break;
-            out.append(buf, n);
-            if (out.size() > (8u << 20)) break;
+        if (!PeekNamedPipe(rd.value, nullptr, 0, nullptr, &avail, nullptr)) break;
+        if (!avail) {
+            if (WaitForSingleObject(process.value, 0) == WAIT_OBJECT_0) break;
+            Sleep(25);
             continue;
         }
-        if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0 && ++idleAfterExit > 20) break;
-        if (GetTickCount64() - t0 > timeoutMs) { timedOut = true; break; }
-        Sleep(50);
+        DWORD n = 0;
+        if (!ReadFile(rd.value, buf, std::min<DWORD>(avail, sizeof(buf)), &n, nullptr) || !n) break;
+        total += n;
+        if (total > (8u << 20)) return false;
+        out.append(buf, n);
+        if (!rpc) continue;
+        size_t end;
+        while ((end = out.find('\n')) != std::string::npos) {
+            const auto prior = rpc->step;
+            rpc->Line(out.substr(0, end), time(nullptr));
+            out.erase(0, end + 1);
+            if (rpc->step == Quota::Rpc::Failed) return false;
+            if (rpc->step == Quota::Rpc::Done) {
+                send.close();
+                WaitForSingleObject(process.value, 1000);
+                return true;
+            }
+            if (prior == Quota::Rpc::WaitInit && rpc->step == Quota::Rpc::WaitQuota &&
+                !SendLine(send.value, Quota::request)) return false;
+        }
     }
-    WaitForSingleObject(pi.hProcess, timedOut ? 0 : 3000);
-    code = 0; GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hProcess); CloseHandle(rd);
-    CloseHandle(job);  // 结束整个进程树，避免残留
-    return true;
+    if (rpc) return false;
+    WaitForSingleObject(process.value, timedOut ? 0 : 1000);
+    return GetExitCodeProcess(process.value, &code) != FALSE;
+}
+
+static Result FetchCodex() {
+    Quota::Rpc rpc;
+    DWORD code = 0;
+    bool timeout = false;
+    std::string data;
+    if (RunCapture(L"codex app-server --listen stdio://", data, code, timeout, 25000, &rpc))
+        return FromWindows(rpc.windows, time(nullptr));
+    Result r;
+    r.status = timeout ? L"Codex 查询超时" : L"请检查 Codex CLI 版本及登录状态";
+    r.statusEn = timeout ? L"Codex timed out" : L"Check Codex CLI and login";
+    return r;
 }
 
 static bool ExtractAntigravity(const JVal& root, std::vector<Item>& out) {
@@ -901,13 +862,14 @@ static bool ExtractMuse(const JVal& root, Result& r) {
     return !r.items.empty();
 }
 
-static Result FetchCli(const std::wstring& cmd, const std::wstring& rawPath) {
+static Result FetchCli(const std::wstring& cmd) {
     Result r;
     std::string out; DWORD code = 0; bool timedOut = false;
     if (!RunCapture(cmd, out, code, timedOut, 90000)) { r.status = L"无法启动命令"; r.statusEn = L"Failed to start command"; return r; }
-    if (!rawPath.empty()) {
-        HANDLE h = CreateFileW(rawPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-        if (h != INVALID_HANDLE_VALUE) { DWORD w; WriteFile(h, out.data(), (DWORD)out.size(), &w, nullptr); CloseHandle(h); }
+    if (timedOut || code != 0) {
+        r.status = timedOut ? L"命令超时" : L"请检查 CLI 安装和登录状态";
+        r.statusEn = timedOut ? L"Command timed out" : L"Check CLI installation and sign-in";
+        return r;
     }
     size_t j = 0;
     for (int tries = 0; tries < 50 && (j = out.find_first_of("{[", j)) != std::string::npos; ++tries, ++j) {
@@ -916,29 +878,8 @@ static Result FetchCli(const std::wstring& cmd, const std::wstring& rawPath) {
         if (!ExtractAntigravity(root, r.items) && !ExtractMuse(root, r)) Extract(root, "", "", r.items);
         if (!r.items.empty()) { r.ok = true; r.dataTime = time(nullptr); return r; }
     }
-    std::wstring tool = cmd.substr(0, cmd.find(L' '));
-    std::wstring w = ToWide(out);
-    if (code == 9009 || w.find(L"不是内部或外部命令") != std::wstring::npos || w.find(L"is not recognized") != std::wstring::npos) {
-        r.status = L"未安装 " + tool + L" CLI";
-        r.statusEn = tool + L" CLI not installed";
-        return r;
-    }
-    if (timedOut) { r.status = L"命令超时"; r.statusEn = L"Command timed out"; return r; }
-    size_t s = 0;
-    while (s < w.size()) {
-        size_t e = w.find(L'\n', s); if (e == std::wstring::npos) e = w.size();
-        std::wstring line = w.substr(s, e - s);
-        while (!line.empty() && iswspace(line.back())) line.pop_back();
-        while (!line.empty() && iswspace(line.front())) line.erase(0, 1);
-        if (!line.empty()) { r.status = line; r.statusEn = line; break; }
-        s = e + 1;
-    }
-    if (r.status.empty()) {
-        wchar_t bz[64], be[64];
-        swprintf_s(bz, L"无输出（退出码 %lu）", code);
-        swprintf_s(be, L"No output (exit %lu)", code);
-        r.status = bz; r.statusEn = be;
-    }
+    r.status = L"未收到有效额度数据";
+    r.statusEn = L"No valid quota data";
     return r;
 }
 
@@ -946,13 +887,11 @@ static Result FetchCli(const std::wstring& cmd, const std::wstring& rawPath) {
 enum { KIND_CODEX = 0, KIND_CLI = 1, KIND_DEEPSEEK = 2, KIND_CLAUDE = 3 };
 struct Source {
     std::wstring key, title; int kind; bool enabled = true;
-    std::wstring arg;               // codex: sessions 目录；cli: 命令；deepseek: ApiKey；claude: credentials 路径
-    std::wstring arg2;              // claude: 可选 AccessToken
+    std::wstring arg; // Built-in CLI command
     double num1 = 10.0, num2 = 0.0; // deepseek: LowBalance, Budget
     COLORREF accent;
     Result res; bool hasRes = false, busy = false;
     ULONGLONG lastStart = 0;
-    std::wstring codexPath; FILETIME codexMt = {};
 };
 
 static HWND g_hwnd;
@@ -1050,11 +989,11 @@ static void EnsureIni() {
         L"; 置顶 1/0；浅色主题(白底黑字) 1/0；Compact=1 为精简浏览；Language=zh/en；BgOpacity 为背景不透明度(0-255)；BackgroundImage 为自选背景图路径\r\n"
         L"; Order 为各模型显示顺序（也可直接在右键菜单 → 排序 中调整）\r\n"
         L"TopMost=1\r\nCompact=0\r\nLightTheme=0\r\nLanguage=zh\r\nBgOpacity=235\r\nBackgroundImage=\r\nWidth=280\r\nCliRefreshMinutes=5\r\nOrder=Codex,Antigravity,Muse,DeepSeek,Claude\r\nX=-1\r\nY=-1\r\n\r\n"
-        L"[Codex]\r\nEnabled=1\r\n; 留空 = %USERPROFILE%\\.codex\\sessions\r\nSessionsDir=\r\n\r\n"
-        L"[Antigravity]\r\nEnabled=1\r\n; 官方文档：agy usage --json（Antigravity CLI v1.5.22+）\r\nCommand=agy usage --json\r\n\r\n"
-        L"[Muse]\r\nEnabled=0\r\n; Meta Muse Code CLI；若命令不同请在此修改\r\nCommand=muse usage --json\r\n\r\n"
-        L"[DeepSeek]\r\nEnabled=1\r\n; 留空则读取环境变量 DEEPSEEK_API_KEY\r\nApiKey=\r\n; 低余额阈值(默认10)；Budget>0 时同时显示进度条\r\nLowBalance=10\r\nBudget=0\r\n\r\n"
-        L"[Claude]\r\nEnabled=1\r\n; 留空 = %USERPROFILE%\\.claude\\.credentials.json\r\nCredentialsFile=\r\n; 可选：直接填 OAuth Token（或设环境变量 CLAUDE_CODE_OAUTH_TOKEN）\r\nAccessToken=\r\n";
+        L"[Codex]\r\nEnabled=1\r\n\r\n"
+        L"[Antigravity]\r\nEnabled=0\r\n\r\n"
+        L"[Muse]\r\nEnabled=0\r\n\r\n"
+        L"[DeepSeek]\r\nEnabled=0\r\nLowBalance=10\r\nBudget=0\r\n\r\n"
+        L"[Claude]\r\nEnabled=0\r\n";
     HANDLE h = CreateFileW(g_ini.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
     DWORD w; WriteFile(h, text, (DWORD)(wcslen(text) * sizeof(wchar_t)), &w, nullptr); CloseHandle(h);
@@ -1076,31 +1015,23 @@ static void LoadConfig() {
         SetWindowPos(g_hwnd, g_top ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 
-    wchar_t prof[MAX_PATH]; GetEnvironmentVariableW(L"USERPROFILE", prof, MAX_PATH);
     std::vector<Source> v(5);
     v[0].key = L"Codex"; v[0].title = L"Codex"; v[0].kind = KIND_CODEX; v[0].accent = RGB(16, 163, 127);
-    v[0].arg = IniStr(L"Codex", L"SessionsDir", L"");
-    if (v[0].arg.empty()) v[0].arg = std::wstring(prof) + L"\\.codex\\sessions";
     v[1].key = L"Antigravity"; v[1].title = L"Antigravity"; v[1].kind = KIND_CLI; v[1].accent = RGB(66, 133, 244);
-    v[1].arg = IniStr(L"Antigravity", L"Command", L"agy usage --json");
+    v[1].arg = L"agy usage --json";
     v[2].key = L"Muse"; v[2].title = L"Meta Muse"; v[2].kind = KIND_CLI; v[2].accent = RGB(160, 110, 255);
-    v[2].arg = IniStr(L"Muse", L"Command", L"muse usage --json");
+    v[2].arg = L"muse usage --json";
     v[3].key = L"DeepSeek"; v[3].title = L"DeepSeek"; v[3].kind = KIND_DEEPSEEK; v[3].accent = RGB(77, 107, 254);
-    v[3].arg = IniStr(L"DeepSeek", L"ApiKey", L"");
     v[3].num1 = _wtof(IniStr(L"DeepSeek", L"LowBalance", L"10").c_str());
     v[3].num2 = _wtof(IniStr(L"DeepSeek", L"Budget", L"0").c_str());
     v[4].key = L"Claude"; v[4].title = L"Claude"; v[4].kind = KIND_CLAUDE; v[4].accent = RGB(217, 119, 87);
-    v[4].arg = IniStr(L"Claude", L"CredentialsFile", L"");
-    if (v[4].arg.empty()) v[4].arg = std::wstring(prof) + L"\\.claude\\.credentials.json";
-    v[4].arg2 = IniStr(L"Claude", L"AccessToken", L"");
-    for (auto& s : v) s.enabled = IniInt(s.key.c_str(), L"Enabled", 1) != 0;
+    for (auto& s : v) s.enabled = IniInt(s.key.c_str(), L"Enabled", s.kind == KIND_CODEX ? 1 : 0) != 0;
     // 按 key 保留已有结果，防止重排后数据错位
     for (auto& ns : v) {
         for (const auto& os : g_src) {
             if (os.key == ns.key) {
                 ns.res = os.res; ns.hasRes = os.hasRes; ns.busy = os.busy;
                 ns.lastStart = os.lastStart;
-                ns.codexPath = os.codexPath; ns.codexMt = os.codexMt;
                 break;
             }
         }
@@ -1166,7 +1097,7 @@ static void RefreshPath() {
 
 static const wchar_t* RUN_KEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 static bool AutorunEnabled() {
-    return RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, L"UsageWidget", RRF_RT_REG_SZ, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
+    return RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, L"UsageWidgetLocal", RRF_RT_REG_SZ, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
 }
 static void SetAutorun(bool on) {
     HKEY k;
@@ -1174,20 +1105,20 @@ static void SetAutorun(bool on) {
     if (on) {
         wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
         std::wstring v = L"\"" + std::wstring(exe) + L"\"";
-        RegSetValueExW(k, L"UsageWidget", 0, REG_SZ, (const BYTE*)v.c_str(), (DWORD)((v.size() + 1) * sizeof(wchar_t)));
-    } else RegDeleteValueW(k, L"UsageWidget");
+        RegSetValueExW(k, L"UsageWidgetLocal", 0, REG_SZ, (const BYTE*)v.c_str(), (DWORD)((v.size() + 1) * sizeof(wchar_t)));
+    } else RegDeleteValueW(k, L"UsageWidgetLocal");
     RegCloseKey(k);
 }
 
 // ============================================================ 获取调度
-struct Task { std::wstring key; int kind; std::wstring arg, arg2, raw, lastPath; FILETIME lastMt; double num1, num2; };
+struct Task { std::wstring key; int kind; std::wstring arg; double num1, num2; };
 struct FetchMsg { std::wstring key; Result res; };
 
 static Result DoFetch(const Task& t) {
-    if (t.kind == KIND_CODEX) return FetchCodex(t.arg, t.lastPath, t.lastMt);
-    if (t.kind == KIND_DEEPSEEK) return FetchDeepSeek(t.arg, t.num1, t.num2);
-    if (t.kind == KIND_CLAUDE) return FetchClaude(t.arg, t.arg2);
-    return FetchCli(t.arg, t.raw);
+    if (t.kind == KIND_CODEX) return FetchCodex();
+    if (t.kind == KIND_DEEPSEEK) return FetchDeepSeek(t.num1, t.num2);
+    if (t.kind == KIND_CLAUDE) return FetchClaude();
+    return FetchCli(t.arg);
 }
 static DWORD WINAPI Worker(LPVOID p) {
     std::unique_ptr<Task> t((Task*)p);
@@ -1195,29 +1126,20 @@ static DWORD WINAPI Worker(LPVOID p) {
     if (!PostMessageW(g_hwnd, WM_APP_RESULT, 0, (LPARAM)msg)) delete msg;
     return 0;
 }
-static Task MakeTask(int i, bool force) {
+static Task MakeTask(int i) {
     Source& s = g_src[i];
-    std::wstring raw = (s.kind == KIND_CLI) ? (g_dir + L"\\raw_" + s.key + L".txt") : L"";
-    Task t{ s.key, s.kind, s.arg, s.arg2, raw, force ? L"" : s.codexPath, s.codexMt, s.num1, s.num2 };
-    return t;
+    return Task{ s.key, s.kind, s.arg, s.num1, s.num2 };
 }
-static void StartFetch(int i, bool force) {
+static void StartFetch(int i) {
     Source& s = g_src[i];
     if (!s.enabled || s.busy) return;
-    if (s.kind == KIND_CLI) RefreshPath();
-    Task* t = new Task(MakeTask(i, force));
+    if (s.kind == KIND_CLI || s.kind == KIND_CODEX) RefreshPath();
+    Task* t = new Task(MakeTask(i));
     s.busy = true; s.lastStart = GetTickCount64();
     HANDLE h = CreateThread(nullptr, 256 * 1024, Worker, t, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
     if (!h) { s.busy = false; delete t; } else CloseHandle(h);
 }
 static void ApplyResult(Source& s, Result&& r) {
-    if (r.unchanged) return;
-    if (s.kind == KIND_CODEX && !r.codexPath.empty()) { s.codexPath = r.codexPath; s.codexMt = r.codexMt; }
-    if (!r.ok && s.hasRes && s.res.ok) {
-        s.res.status = L"刷新失败：" + r.status;
-        s.res.statusEn = L"Refresh failed: " + (r.statusEn.empty() ? r.status : r.statusEn);
-        return;
-    }
     s.res = std::move(r); s.hasRes = true;
 }
 
@@ -1788,8 +1710,8 @@ static void ShowMenu(HWND hw, int x, int y) {
     DestroyMenu(m);
 }
 
-static void RefreshAll(bool force) {
-    for (int i = 0; i < (int)g_src.size(); ++i) StartFetch(i, force);
+static void RefreshAll() {
+    for (int i = 0; i < (int)g_src.size(); ++i) StartFetch(i);
     Relayout();
 }
 
@@ -1827,7 +1749,7 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         ShowMenu(hw, pt.x, pt.y);
         return 0;
     }
-    case WM_NCLBUTTONDBLCLK: LoadConfig(); RefreshAll(true); return 0;
+    case WM_NCLBUTTONDBLCLK: LoadConfig(); RefreshAll(); return 0;
     case WM_NCRBUTTONUP: ShowMenu(hw, GET_X_LPARAM(lp), GET_Y_LPARAM(lp)); return 0;
     case WM_EXITSIZEMOVE: {
         RECT rc; GetWindowRect(hw, &rc);
@@ -1843,7 +1765,7 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             if (!g_src[idx].enabled || enabledCount > 1) {
                 g_src[idx].enabled = !g_src[idx].enabled;
                 IniSetInt(g_src[idx].key.c_str(), L"Enabled", g_src[idx].enabled ? 1 : 0);
-                if (g_src[idx].enabled) StartFetch(idx, false);
+                if (g_src[idx].enabled) StartFetch(idx);
                 Relayout();
             }
             return 0;
@@ -1891,7 +1813,7 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         switch (id) {
-        case ID_REFRESH: LoadConfig(); g_bgCachePath.clear(); RefreshAll(true); break;
+        case ID_REFRESH: LoadConfig(); g_bgCachePath.clear(); RefreshAll(); break;
         case ID_COMPACT: ToggleCompact(); break;
         case ID_LIGHT:
             g_light = !g_light;
@@ -1931,7 +1853,24 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         ULONGLONG now = GetTickCount64();
         for (int i = 0; i < (int)g_src.size(); ++i) {
             Source& s = g_src[i];
-            if (!s.hasRes || now - s.lastStart >= (ULONGLONG)g_cliMin * 60000ULL) StartFetch(i, false);
+            const auto interval = s.kind == KIND_CLAUDE ? 30000ULL : (ULONGLONG)g_cliMin * 60000ULL;
+            if (s.enabled && s.hasRes && s.res.ok && (s.kind == KIND_CODEX || s.kind == KIND_CLAUDE)) {
+                const time_t wall = time(nullptr);
+                auto& items = s.res.items;
+                auto end = std::remove_if(items.begin(), items.end(),
+                    [wall](const Item& item) { return item.reset && item.reset <= wall; });
+                if (s.kind == KIND_CLAUDE && wall - s.res.dataTime > 3600) end = items.begin();
+                if (end != items.end()) {
+                    items.erase(end, items.end());
+                    if (items.empty()) {
+                        s.res.ok = false;
+                        s.res.status = L"额度已过期，等待刷新";
+                        s.res.statusEn = L"Quota expired, waiting for refresh";
+                    }
+                    Relayout();
+                }
+            }
+            if (!s.hasRes || now - s.lastStart >= interval) StartFetch(i);
         }
         RedrawLayered();                     // 更新倒计时
         return 0;
@@ -1974,8 +1913,8 @@ static void EnableEcoQoS() {
 static int RenderSnapshot(const wchar_t* path) {
     for (int i = 0; i < (int)g_src.size(); ++i) {
         if (!g_src[i].enabled) continue;
-        if (g_src[i].kind == KIND_CLI) RefreshPath();
-        Result r = DoFetch(MakeTask(i, true));
+        if (g_src[i].kind == KIND_CLI || g_src[i].kind == KIND_CODEX) RefreshPath();
+        Result r = DoFetch(MakeTask(i));
         ApplyResult(g_src[i], std::move(r));
     }
     g_dpi = 144; MakeFonts();
@@ -2021,11 +1960,14 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmdLine, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
     g_dir = exe; g_dir = g_dir.substr(0, g_dir.find_last_of(L'\\'));
-    g_ini = g_dir + L"\\UsageWidget.ini";
+    g_ini = g_dir + L"\\UsageWidgetLocal.ini";
+    int argc = 0; LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv && argc == 2 && !wcscmp(argv[1], L"--claude-statusline")) {
+        LocalFree(argv);
+        return StatusLine();
+    }
     LoadConfig();
-
-    int argc; LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (argc >= 3 && !wcscmp(argv[1], L"--render")) {
+    if (argv && argc >= 3 && !wcscmp(argv[1], L"--render")) {
         for (int i = 3; i < argc; ++i) {
             if (!wcscmp(argv[i], L"--light")) g_light = true;
             else if (!wcscmp(argv[i], L"--dark")) g_light = false;
@@ -2037,7 +1979,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmdLine, int) {
         return RenderSnapshot(argv[2]);
     }
 
-    HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Local\\UsageWidget_SingleInstance");
+    if (argv) LocalFree(argv);
+    HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Local\\UsageWidgetLocal_SingleInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
     EnableEcoQoS();
 
@@ -2062,7 +2005,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmdLine, int) {
 
     Relayout();
     ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
-    RefreshAll(true);
+    RefreshAll();
     SetCoalescableTimer(g_hwnd, 1, 30000, nullptr, 5000);   // 30 s，允许 5 s 合并以减少唤醒
 
     MSG m;
