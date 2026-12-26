@@ -4,6 +4,7 @@
 //   Codex       : 读取 %USERPROFILE%\.codex\sessions\YYYY\MM\DD\*.jsonl 末尾的 rate_limits（纯本地，零网络）
 //   Antigravity : 官方命令 `agy usage --json`
 //   Meta Muse   : `muse usage --json`（可在 ini 中修改）
+//   中转站      : 第三方 API 站点余额，见 Relay.h / SiteManager.h
 // 构建: build.bat
 
 #define WIN32_LEAN_AND_MEAN
@@ -36,6 +37,8 @@
 #pragma comment(lib, "windowscodecs.lib")
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "crypt32.lib")
+#pragma comment(lib, "comctl32.lib")
 
 static bool g_en = false;
 static const wchar_t* Tr(const wchar_t* zh, const wchar_t* en) { return g_en ? en : zh; }
@@ -943,7 +946,8 @@ static Result FetchCli(const std::wstring& cmd, const std::wstring& rawPath) {
 }
 
 // ============================================================ 全局状态
-enum { KIND_CODEX = 0, KIND_CLI = 1, KIND_DEEPSEEK = 2, KIND_CLAUDE = 3 };
+enum { KIND_CODEX = 0, KIND_CLI = 1, KIND_DEEPSEEK = 2, KIND_CLAUDE = 3, KIND_SITE = 4 };
+struct SiteCfg;
 struct Source {
     std::wstring key, title; int kind; bool enabled = true;
     std::wstring arg;               // codex: sessions 目录；cli: 命令；deepseek: ApiKey；claude: credentials 路径
@@ -953,6 +957,8 @@ struct Source {
     Result res; bool hasRes = false, busy = false;
     ULONGLONG lastStart = 0;
     std::wstring codexPath; FILETIME codexMt = {};
+    std::shared_ptr<SiteCfg> site;  // 中转站配置
+    std::wstring sig;               // 中转站配置指纹
 };
 
 static HWND g_hwnd;
@@ -972,7 +978,7 @@ static std::wstring g_bgCachePath;
 #define WM_APP_RESULT (WM_APP + 1)
 enum {
     ID_REFRESH = 1, ID_COMPACT, ID_TOP, ID_LIGHT, ID_BG_PICK, ID_BG_CLEAR,
-    ID_LANG_ZH, ID_LANG_EN, ID_AUTORUN, ID_CONFIG, ID_FOLDER, ID_EXIT,
+    ID_LANG_ZH, ID_LANG_EN, ID_AUTORUN, ID_CONFIG, ID_FOLDER, ID_EXIT, ID_SITES,
     ID_SRC_BASE = 100,
     ID_MOVE_UP_BASE = 200,
     ID_MOVE_DOWN_BASE = 250,
@@ -1042,6 +1048,9 @@ static void IniSetInt(const wchar_t* sec, const wchar_t* key, int v) {
     wchar_t b[32]; swprintf_s(b, L"%d", v); WritePrivateProfileStringW(sec, key, b, g_ini.c_str());
 }
 
+#include "Relay.h"
+#include "SiteManager.h"
+
 static void EnsureIni() {
     if (GetFileAttributesW(g_ini.c_str()) != INVALID_FILE_ATTRIBUTES) return;
     const wchar_t* text =
@@ -1093,11 +1102,18 @@ static void LoadConfig() {
     v[4].arg = IniStr(L"Claude", L"CredentialsFile", L"");
     if (v[4].arg.empty()) v[4].arg = std::wstring(prof) + L"\\.claude\\.credentials.json";
     v[4].arg2 = IniStr(L"Claude", L"AccessToken", L"");
+    static const COLORREF SITE_COLORS[] = { RGB(38, 166, 154), RGB(236, 112, 99), RGB(241, 178, 58), RGB(126, 148, 242), RGB(186, 120, 200), RGB(120, 170, 80) };
+    for (auto& c : LoadSites()) {
+        Source s; s.key = SiteSec(c.id); s.title = c.name; s.kind = KIND_SITE;
+        s.accent = SITE_COLORS[_wtoi(c.id.c_str()) % 6];
+        s.sig = SiteSig(c); s.site = std::make_shared<SiteCfg>(std::move(c));
+        v.push_back(std::move(s));
+    }
     for (auto& s : v) s.enabled = IniInt(s.key.c_str(), L"Enabled", 1) != 0;
     // 按 key 保留已有结果，防止重排后数据错位
     for (auto& ns : v) {
         for (const auto& os : g_src) {
-            if (os.key == ns.key) {
+            if (os.key == ns.key && os.sig == ns.sig) {
                 ns.res = os.res; ns.hasRes = os.hasRes; ns.busy = os.busy;
                 ns.lastStart = os.lastStart;
                 ns.codexPath = os.codexPath; ns.codexMt = os.codexMt;
@@ -1180,25 +1196,26 @@ static void SetAutorun(bool on) {
 }
 
 // ============================================================ 获取调度
-struct Task { std::wstring key; int kind; std::wstring arg, arg2, raw, lastPath; FILETIME lastMt; double num1, num2; };
-struct FetchMsg { std::wstring key; Result res; };
+struct Task { std::wstring key; int kind; std::wstring arg, arg2, raw, lastPath; FILETIME lastMt; double num1, num2; std::shared_ptr<SiteCfg> site; std::wstring sig; };
+struct FetchMsg { std::wstring key; Result res; std::wstring sig; };
 
 static Result DoFetch(const Task& t) {
     if (t.kind == KIND_CODEX) return FetchCodex(t.arg, t.lastPath, t.lastMt);
     if (t.kind == KIND_DEEPSEEK) return FetchDeepSeek(t.arg, t.num1, t.num2);
     if (t.kind == KIND_CLAUDE) return FetchClaude(t.arg, t.arg2);
+    if (t.kind == KIND_SITE) return FetchRelay(*t.site);
     return FetchCli(t.arg, t.raw);
 }
 static DWORD WINAPI Worker(LPVOID p) {
     std::unique_ptr<Task> t((Task*)p);
-    FetchMsg* msg = new FetchMsg{ t->key, DoFetch(*t) };
+    FetchMsg* msg = new FetchMsg{ t->key, DoFetch(*t), t->sig };
     if (!PostMessageW(g_hwnd, WM_APP_RESULT, 0, (LPARAM)msg)) delete msg;
     return 0;
 }
 static Task MakeTask(int i, bool force) {
     Source& s = g_src[i];
     std::wstring raw = (s.kind == KIND_CLI) ? (g_dir + L"\\raw_" + s.key + L".txt") : L"";
-    Task t{ s.key, s.kind, s.arg, s.arg2, raw, force ? L"" : s.codexPath, s.codexMt, s.num1, s.num2 };
+    Task t{ s.key, s.kind, s.arg, s.arg2, raw, force ? L"" : s.codexPath, s.codexMt, s.num1, s.num2, s.site, s.sig };
     return t;
 }
 static void StartFetch(int i, bool force) {
@@ -1207,7 +1224,7 @@ static void StartFetch(int i, bool force) {
     if (s.kind == KIND_CLI) RefreshPath();
     Task* t = new Task(MakeTask(i, force));
     s.busy = true; s.lastStart = GetTickCount64();
-    HANDLE h = CreateThread(nullptr, 256 * 1024, Worker, t, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    HANDLE h = CreateThread(nullptr, s.kind == KIND_SITE ? 1024 * 1024 : 256 * 1024, Worker, t, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
     if (!h) { s.busy = false; delete t; } else CloseHandle(h);
 }
 static void ApplyResult(Source& s, Result&& r) {
@@ -1352,6 +1369,7 @@ static int LayoutCompact(HDC dc, bool draw, int W) {
         std::wstring name;
         std::vector<const Item*> items;
         std::wstring msg;
+        bool site = false, stale = false;
     };
     std::vector<CompactRow> rows;
 
@@ -1379,16 +1397,27 @@ static int LayoutCompact(HDC dc, bool draw, int W) {
             CompactRow cr; cr.accent = s.accent;
             cr.name = (s.key == L"Muse") ? L"Muse" : s.title;
             for (const auto& it : s.res.items) cr.items.push_back(&it);
+            cr.site = s.kind == KIND_SITE; cr.stale = cr.site && !s.res.status.empty();
             rows.push_back(std::move(cr));
         }
     }
 
+    if (rows.empty()) {
+        if (draw) Txt(dc, g_fSmall, th.dim, Tr(L"右键添加中转站或平台", L"Right-click to add"), padX, y, dataRight, y + rowH, DT_LEFT);
+        y += rowH;
+    }
     for (size_t ri = 0; ri < rows.size(); ++ri) {
         const auto& cr = rows[ri];
         if (ri > 0) y += rowGap;
         if (draw) {
             FillRound(dc, padX, y + S(4), padX + S(3), y + rowH - S(4), S(2), cr.accent);
-            Txt(dc, g_fTitle, th.text, cr.name, padX + S(7), y, dataLeft, y + rowH, DT_LEFT);
+            int nameRight = dataLeft;
+            if (cr.site) {   // 站点名较长且只有一个数值：名称占满剩余宽度
+                SIZE vs = { 0, 0 }; const std::wstring& v = cr.items[0]->valueText;
+                SelectObject(dc, g_fPct); GetTextExtentPoint32W(dc, v.c_str(), (int)v.size(), &vs);
+                nameRight = std::max(dataLeft, dataRight - (int)vs.cx - S(8));
+            }
+            Txt(dc, g_fTitle, th.text, cr.name, padX + S(7), y, nameRight, y + rowH, DT_LEFT);
             if (!cr.items.empty()) {
                 int n = (int)cr.items.size();
                 if (n == 1) {
@@ -1396,7 +1425,7 @@ static int LayoutCompact(HDC dc, bool draw, int W) {
                     double rem = (it.reset && it.reset <= now) ? 100.0 : it.remain;
                     std::wstring valStr = it.valueText;
                     if (valStr.empty()) { wchar_t p[16]; swprintf_s(p, L"%.0f%%", rem); valStr = p; }
-                    COLORREF vc = LevelColor(rem);
+                    COLORREF vc = cr.stale ? th.dim : LevelColor(rem);   // 灰色 = 刷新失败，显示的是旧余额
                     Txt(dc, g_fPct, vc, valStr, dataLeft, y, dataRight, y + rowH, DT_RIGHT);
                     if (it.showBar) {
                         int by = y + rowH;
@@ -1523,6 +1552,10 @@ static int Layout(HDC dc, bool draw, int W) {
             if (draw) Txt(dc, g_fSmall, th.dim, msg, pad, y, W - pad, y + rowH, DT_LEFT);
             y += rowH;
         }
+    }
+    if (first) {
+        if (draw) Txt(dc, g_fSmall, th.dim, Tr(L"右键添加中转站或平台", L"Right-click to add a site or provider"), pad, y, W - pad - btnGap, y + hdrH, DT_LEFT);
+        y += hdrH;
     }
     if (draw) {
         int cx = (g_toggleRc.left + g_toggleRc.right) / 2;
@@ -1701,6 +1734,11 @@ static bool PickBgImage(HWND hw) {
 }
 
 // ============================================================ 窗口
+static std::wstring MenuText(const std::wstring& s) {   // 站点名里的 & 不当作快捷键
+    std::wstring r; for (wchar_t c : s) { r += c; if (c == L'&') r += c; }
+    return r;
+}
+
 static void ShowMenu(HWND hw, int x, int y) {
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING | (g_compact ? MF_CHECKED : 0), ID_COMPACT, Tr(L"精简浏览", L"Compact view"));
@@ -1729,8 +1767,9 @@ static void ShowMenu(HWND hw, int x, int y) {
     for (size_t i = 0; i < g_src.size(); ++i) {
         UINT flags = MF_STRING | (g_src[i].enabled ? MF_CHECKED : 0);
         if (g_src[i].enabled && enabledCount <= 1) flags |= MF_GRAYED;
-        AppendMenuW(m, flags, ID_SRC_BASE + i, g_src[i].title.c_str());
+        AppendMenuW(m, flags, ID_SRC_BASE + i, MenuText(g_src[i].title).c_str());
     }
+    AppendMenuW(m, MF_STRING, ID_SITES, Tr(L"中转站管理…", L"Relay sites…"));
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     HMENU mSort = CreatePopupMenu();
     for (size_t i = 0; i < g_src.size(); ++i) {
@@ -1740,7 +1779,7 @@ static void ShowMenu(HWND hw, int x, int y) {
         AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(sub, MF_STRING | (i == 0 ? MF_GRAYED : 0), ID_MOVE_TOP_BASE + i, Tr(L"置顶", L"Move to top"));
         AppendMenuW(sub, MF_STRING | (i + 1 >= g_src.size() ? MF_GRAYED : 0), ID_MOVE_BOTTOM_BASE + i, Tr(L"置底", L"Move to bottom"));
-        std::wstring lbl = g_src[i].title + (g_src[i].enabled ? L"" : Tr(L"（已隐藏）", L" (hidden)"));
+        std::wstring lbl = MenuText(g_src[i].title) + (g_src[i].enabled ? L"" : Tr(L"（已隐藏）", L" (hidden)"));
         AppendMenuW(mSort, MF_POPUP, (UINT_PTR)sub, lbl.c_str());
     }
     AppendMenuW(m, MF_POPUP, (UINT_PTR)mSort, Tr(L"排序", L"Order"));
@@ -1923,6 +1962,11 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_AUTORUN: SetAutorun(!AutorunEnabled()); break;
         case ID_CONFIG: ShellExecuteW(hw, L"open", L"notepad.exe", (L"\"" + g_ini + L"\"").c_str(), nullptr, SW_SHOWNORMAL); break;
         case ID_FOLDER: ShellExecuteW(hw, L"open", g_dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
+        case ID_SITES: {
+            wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+            ShellExecuteW(hw, L"open", exe, (L"--sites " + std::to_wstring((unsigned long long)(ULONG_PTR)hw)).c_str(), g_dir.c_str(), SW_SHOWNORMAL);
+            break;
+        }
         case ID_EXIT: DestroyWindow(hw); break;
         }
         return 0;
@@ -1939,11 +1983,16 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_RESULT: {
         std::unique_ptr<FetchMsg> msg((FetchMsg*)lp);
         for (auto& s : g_src) {
-            if (s.key == msg->key) { s.busy = false; ApplyResult(s, std::move(msg->res)); break; }
+            if (s.key == msg->key && s.sig == msg->sig) { s.busy = false; ApplyResult(s, std::move(msg->res)); break; }
         }
         Relayout();
         return 0;
     }
+    case WM_APP_RELOAD:   // 中转站管理窗口保存后通知
+        LoadConfig();
+        for (int i = 0; i < (int)g_src.size(); ++i) if (!g_src[i].hasRes) StartFetch(i, false);
+        RedrawLayered(true);
+        return 0;
     case WM_DPICHANGED: {
         g_dpi = HIWORD(wp); MakeFonts();
         RECT* rc = (RECT*)lp;
@@ -2015,16 +2064,34 @@ static int RenderSnapshot(const wchar_t* path) {
     return 0;
 }
 
+// 测试用：--dump out.txt  同步获取一次数据并输出 UTF-8 文本
+static int DumpResults(const wchar_t* path) {
+    std::wstring o;
+    for (int i = 0; i < (int)g_src.size(); ++i) {
+        if (!g_src[i].enabled) continue;
+        Result r = DoFetch(MakeTask(i, true));
+        o += g_src[i].title + (r.ok ? L"\tok" : L"\tfail\t" + r.status);
+        if (r.ok) for (auto& it : r.items) o += L"\t" + it.valueText + L"\t" + it.subText + L"\t" + r.extra;
+        o += L"\n";
+    }
+    std::string u = ToUtf8(o);
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return 1;
+    DWORD w; WriteFile(f, u.data(), (DWORD)u.size(), &w, nullptr); CloseHandle(f);
+    return 0;
+}
+
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmdLine, int) {
-    ImmDisableIME((DWORD)-1);
-    ImmDisableTextFrameService((DWORD)-1);
+    int argc; LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    const bool manage = argc >= 2 && !wcscmp(argv[1], L"--sites");   // 管理窗口需要输入法
+    if (!manage) { ImmDisableIME((DWORD)-1); ImmDisableTextFrameService((DWORD)-1); }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
     g_dir = exe; g_dir = g_dir.substr(0, g_dir.find_last_of(L'\\'));
     g_ini = g_dir + L"\\UsageWidget.ini";
     LoadConfig();
-
-    int argc; LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (manage) return sm::Run(hi, argc >= 3 ? (HWND)(ULONG_PTR)_wcstoui64(argv[2], nullptr, 10) : nullptr);
+    if (argc >= 3 && !wcscmp(argv[1], L"--dump")) return DumpResults(argv[2]);
     if (argc >= 3 && !wcscmp(argv[1], L"--render")) {
         for (int i = 3; i < argc; ++i) {
             if (!wcscmp(argv[i], L"--light")) g_light = true;

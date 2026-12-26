@@ -100,6 +100,18 @@ An ultra-lightweight native Win32 desktop widget for Windows to monitor AI codin
 
 ---
 
+## Third-Party Relay Balances
+
+Right-click the widget → **Relay sites…** → **Add site**, enter the site URL and API key, choose a template, press **Test**, then save.
+
+- **`/v1/usage`**: balance and unit.
+- **`/api/user/quota`**: plan, balance and used amount. The default divisor is `68493.15`; use `500000` if the site counts 500000 quota as 1 USD.
+- **Custom**: paste one `({ request, extractor })` template. `{{baseUrl}}` and `{{apiKey}}` are supported.
+
+Keys are encrypted with Windows DPAPI in `UsageWidget.ini`, so only the current Windows user can decrypt them. A key is only sent to the site you entered; templates that target another site are blocked. Custom templates are stored in `sites\`.
+
+---
+
 ## Meta Muse Data Source & Scheduled JSON
 
 `UsageWidget` has a single Muse ingestion path: it runs the command configured under `[Muse] Command=` in `UsageWidget.ini` and parses the JSON output (preferring the dedicated `ExtractMuse` parser for **`Weekly`** and **`Permanent`**, with a generic heuristic fallback if those fields are absent).

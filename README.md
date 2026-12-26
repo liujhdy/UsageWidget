@@ -100,6 +100,18 @@
 
 ---
 
+## 第三方中转站余额
+
+右键悬浮窗 →「中转站管理…」→「添加站点」，填站点地址和 API Key，选模板，点「测试查询」确认后保存。
+
+- **`/v1/usage`**：显示余额和单位。
+- **`/api/user/quota`**：显示套餐、余额和已用。默认除数为 `68493.15`；若站点按 `500000` 额度 = 1 美元计算，请把「换算除数」改为 `500000`。
+- **自定义**：粘贴一个 `({ request, extractor })` 模板，支持 `{{baseUrl}}` 和 `{{apiKey}}`。
+
+API Key 用 Windows DPAPI 加密后存入 `UsageWidget.ini`，仅当前 Windows 用户可解密，换电脑需重新填写。Key 只会发往所填的站点，模板指向其他网站时会被拦截。自定义模板保存在 `sites\` 目录。
+
+---
+
 ## Meta Muse 数据来源与定时任务方案
 
 `UsageWidget` 本身只提供一种 Muse 读取入口：执行 `UsageWidget.ini` 中 `[Muse] Command=` 指定的命令并解析其输出的 JSON（优先走专用 `ExtractMuse` 提取 **`每周`** 与 **`永久`**，若格式变动不含 `weekly` / `permanent` 字段则回退通用启发式解析）。
@@ -167,6 +179,10 @@ build.bat
 
 脚本会通过 `vswhere.exe` 自动定位 MSVC 工具链并编译生成 `UsageWidget.exe`。
 
+也可以用 MinGW-w64（GCC 11+，如 [w64devkit](https://github.com/skeeto/w64devkit)）运行 `sh build-mingw.sh`。
+
+测试（需要 Node.js，使用本地模拟站点）：`node --test tests/relay.test.js`、`node tests/manager.test.js`。
+
 ---
 
 ## 已知限制与说明
@@ -180,3 +196,5 @@ build.bat
 ## 许可证
 
 本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（SPDX: `LicenseRef-MITNC-1.0`），属于源码可用（source-available）协议。
+
+中转站模板由 [QuickJS-ng](https://github.com/quickjs-ng/quickjs) 执行，采用 MIT 许可证，见 `third_party/quickjs/LICENSE`。
