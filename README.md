@@ -68,7 +68,7 @@
 
   | 服务 | 数据来源 | 显示内容 |
   | --- | --- | --- |
-  | **Codex** | 实时接口 `chatgpt.com/backend-api/wham/usage`（失败自动回退 `~/.codex/sessions` 本地日志） | `5小时` / `每周` 剩余百分比与重置倒计时 |
+  | **Codex** | 官方 CLI `codex app-server`（失败时依次回退到在线接口、`~/.codex/sessions` 本地日志） | `5小时` / `每周` 剩余百分比与重置倒计时 |
   | **Antigravity** | 官方 CLI `agy usage --json` | `Gemini 5小时 / 每周`、`Claude 5小时 / 每周` |
   | **Meta Muse** | CLI `muse usage --json`，或通过定时任务读取本地 `muse-usage.json` | `每周`（含重置倒计时）与 `永久`（含剩余 / 总 token） |
   | **DeepSeek** | 官方 API `api.deepseek.com/user/balance` | 总余额（`¥` / `$`）、赠送与充值明细（可选 `Budget` 显示比例条） |
@@ -81,7 +81,9 @@
   - **自定义排序**：上移 / 下移 / 置顶 / 置底（`[General] Order=`）
   - **外观**：深色主题 / 浅色主题（白底黑字）、自选背景图片（PNG / JPG / BMP / WebP，等比铺满裁剪）、背景不透明度（`100%` ~ `0%`）
   - **语言 / Language**：中文（默认）/ English 全界面即时切换，无需重新请求接口
-  - 窗口置顶、开机自启、打开配置文件、打开程序目录
+  - **大小比例**：`75%` ~ `200%`，或按住 `Ctrl` 滚动滚轮每次微调 5%（`Scale=`，范围 50-300）
+  - **显示位置**：始终置顶 / 普通窗口 / 只在桌面显示（位于其他窗口之下，按 `Win+D` 显示桌面时可见）
+  - 开机自启、打开配置文件、打开程序目录
 - 整窗任意位置可拖动，自动记忆窗口位置与每显示器 DPI 缩放。
 
 ---
@@ -90,13 +92,25 @@
 
 1. 从 [Releases](https://github.com/KaN9M1/UsageWidget/releases/latest) 下载 `UsageWidget.exe`，放入任意文件夹双击运行即可（首次启动会自动生成 `UsageWidget.ini`）。
 2. 按需配置各数据源（修改保存后双击小部件即可刷新）：
-   - **Codex**：本机已登录 Codex 时自动读取 `%USERPROFILE%\.codex\auth.json`。
+   - **Codex**：安装并登录 Codex CLI（`codex login`）即可。命令可在 `[Codex] Command=` 修改，留空则只用在线接口和本地日志。
    - **Antigravity**：安装并登录 Antigravity CLI（`agy` v1.5.22+）。
    - **Meta Muse**：见下方 [Meta Muse 数据来源与定时任务方案](#meta-muse-数据来源与定时任务方案)。
    - **DeepSeek**：在 `[DeepSeek]` 中填入 `ApiKey=`，或设置环境变量 `DEEPSEEK_API_KEY`（推荐，避免明文写入配置文件）。可选设置 `LowBalance=10` 与 `Budget=0`（`>0` 时同时显示比例条）。
    - **Claude**：运行 `claude login` 生成 `%USERPROFILE%\.claude\.credentials.json`，或在 `[Claude]` 填入 `AccessToken=` / 设置环境变量 `CLAUDE_CODE_OAUTH_TOKEN`。
 
 > **隐私说明**：所有凭据仅在本地读取并直接发送至对应服务官方域名，不会上传到任何第三方服务器。`UsageWidget.ini`、`raw_*.txt` 与 `muse-usage.json` 均已加入 `.gitignore`。
+
+---
+
+## 第三方中转站余额
+
+右键悬浮窗 →「中转站管理…」→「添加站点」，填站点地址和 API Key，选模板，点「测试查询」确认后保存。
+
+- **`/v1/usage`**：显示余额和单位。
+- **`/api/user/quota`**：显示套餐、余额和已用。默认除数为 `68493.15`；若站点按 `500000` 额度 = 1 美元计算，请把「换算除数」改为 `500000`。
+- **自定义**：粘贴一个 `({ request, extractor })` 模板，支持 `{{baseUrl}}` 和 `{{apiKey}}`。
+
+API Key 用 Windows DPAPI 加密后存入 `UsageWidget.ini`，仅当前 Windows 用户可解密，换电脑需重新填写。Key 只会发往所填的站点，模板指向其他网站时会被拦截。自定义模板保存在 `sites\` 目录。
 
 ---
 
@@ -167,6 +181,10 @@ build.bat
 
 脚本会通过 `vswhere.exe` 自动定位 MSVC 工具链并编译生成 `UsageWidget.exe`。
 
+也可以用 MinGW-w64（GCC 11+，如 [w64devkit](https://github.com/skeeto/w64devkit)）运行 `sh build-mingw.sh`。
+
+测试（需要 Node.js，使用本地模拟站点）：`node --test tests/relay.test.js tests/cli.test.js`、`node tests/manager.test.js`。`tests/layer.ps1` 检查窗口层级，会短暂显示一次桌面。
+
 ---
 
 ## 已知限制与说明
@@ -180,3 +198,5 @@ build.bat
 ## 许可证
 
 本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（SPDX: `LicenseRef-MITNC-1.0`），属于源码可用（source-available）协议。
+
+中转站模板由 [QuickJS-ng](https://github.com/quickjs-ng/quickjs) 执行，采用 MIT 许可证，见 `third_party/quickjs/LICENSE`。
